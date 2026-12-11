@@ -2,7 +2,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 use crate::dream::{DEFAULT_MAX_INBOX, DEFAULT_MIN_NOISE_EXPOSES};
-use crate::service::DEFAULT_DREAM_TIME;
+use crate::service::{DEFAULT_BACKUP_SYNC_INTERVAL, DEFAULT_BACKUP_TIME, DEFAULT_DREAM_TIME};
 use crate::VERSION;
 
 pub const DEFAULT_IDLE_SECS: u64 = 1800;
@@ -13,6 +13,9 @@ pub enum ServiceAction {
         dir: Option<PathBuf>,
         bin: Option<PathBuf>,
         dream_time: String,
+        backup_time: String,
+        backup_sync_interval: String,
+        with_backup: bool,
         no_enable: bool,
     },
     Status {
@@ -96,6 +99,27 @@ pub enum Command {
         min_noise_exposes: usize,
         json: bool,
     },
+    Backup {
+        dir: Option<PathBuf>,
+        snapshot: bool,
+        bucket: Option<String>,
+        prefix: Option<String>,
+        region: Option<String>,
+        endpoint_url: Option<String>,
+        dry_run: bool,
+        json: bool,
+    },
+    Restore {
+        dir: Option<PathBuf>,
+        from: String,
+        bucket: Option<String>,
+        prefix: Option<String>,
+        region: Option<String>,
+        endpoint_url: Option<String>,
+        embed: Option<String>,
+        no_sync: bool,
+        json: bool,
+    },
     Service(ServiceAction),
     Help,
     Version,
@@ -120,7 +144,9 @@ COMMANDS:\n\
   mcp       [--dir <path>] [--shared] [--idle-secs <n>] [--embed <openrouter|local>]\n\
   daemon    [--dir <path>] [--idle-secs <n>] [--embed <openrouter|local>]\n\
   dream     [--dir <path>] [--dry-run] [--model <m>] [--max-inbox <n>] [--min-noise-exposes <n>] [--json]\n\
-  service   install [--dir <path>] [--bin <path>] [--dream-time <HH:MM>] [--no-enable]\n\
+  backup    [--dir <path>] [--snapshot] [--bucket <b>] [--prefix <p>] [--region <r>] [--endpoint-url <u>] [--dry-run] [--json]\n\
+  restore   [--dir <path>] [--from <s3-uri|latest|latest-snapshot|name>] [--bucket <b>] [--prefix <p>] [--region <r>] [--endpoint-url <u>] [--embed <openrouter|local>] [--no-sync] [--json]\n\
+  service   install [--dir <path>] [--bin <path>] [--dream-time <HH:MM>] [--backup-time <HH:MM>] [--backup-sync-interval <6h>] [--with-backup] [--no-enable]\n\
             status [--dir <path>] [--json]\n\
             uninstall\n\n\
 GLOBAL OPTIONS:\n\
@@ -135,7 +161,11 @@ ENVIRONMENT:\n\
   OPENROUTER_API_KEY        API key used when OpenRouter embeddings or dream LLM are enabled\n\
   CORTEX_MD_LLM_URL         Override chat completions URL for `cortex-md dream`\n\
   CORTEX_MD_LLM_MODEL       Override LLM model for `cortex-md dream` (default: deepseek/deepseek-v4-flash-latest)\n\
-  CORTEX_MD_LLM_KEY         Override API key for `cortex-md dream` (falls back to OPENROUTER_API_KEY)\n"
+  CORTEX_MD_LLM_KEY         Override API key for `cortex-md dream` (falls back to OPENROUTER_API_KEY)\n\
+  CORTEX_MD_BACKUP_BUCKET   Override S3 backup bucket\n\
+  CORTEX_MD_BACKUP_PREFIX   Override S3 backup prefix (default: cortex-md)\n\
+  CORTEX_MD_BACKUP_REGION   Override S3 backup region\n\
+  CORTEX_MD_BACKUP_ENDPOINT Override S3-compatible endpoint URL (e.g. Cloudflare R2 / MinIO)\n"
     )
 }
 
@@ -545,6 +575,83 @@ where
                 json,
             })
         }
+        "backup" => {
+            let mut dir = None;
+            let mut snapshot = false;
+            let mut bucket = None;
+            let mut prefix = None;
+            let mut region = None;
+            let mut endpoint_url = None;
+            let mut dry_run = false;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--dir" => dir = Some(PathBuf::from(next_value(rest, &mut i, "--dir")?)),
+                    "--snapshot" => snapshot = true,
+                    "--bucket" => bucket = Some(next_value(rest, &mut i, "--bucket")?),
+                    "--prefix" => prefix = Some(next_value(rest, &mut i, "--prefix")?),
+                    "--region" => region = Some(next_value(rest, &mut i, "--region")?),
+                    "--endpoint-url" => {
+                        endpoint_url = Some(next_value(rest, &mut i, "--endpoint-url")?)
+                    }
+                    "--dry-run" => dry_run = true,
+                    "--json" => json = true,
+                    other => return Err(format!("Unknown argument for backup: {other}")),
+                }
+                i += 1;
+            }
+            Ok(Command::Backup {
+                dir,
+                snapshot,
+                bucket,
+                prefix,
+                region,
+                endpoint_url,
+                dry_run,
+                json,
+            })
+        }
+        "restore" => {
+            let mut dir = None;
+            let mut from = "latest".to_string();
+            let mut bucket = None;
+            let mut prefix = None;
+            let mut region = None;
+            let mut endpoint_url = None;
+            let mut embed = None;
+            let mut no_sync = false;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--dir" => dir = Some(PathBuf::from(next_value(rest, &mut i, "--dir")?)),
+                    "--from" => from = next_value(rest, &mut i, "--from")?,
+                    "--bucket" => bucket = Some(next_value(rest, &mut i, "--bucket")?),
+                    "--prefix" => prefix = Some(next_value(rest, &mut i, "--prefix")?),
+                    "--region" => region = Some(next_value(rest, &mut i, "--region")?),
+                    "--endpoint-url" => {
+                        endpoint_url = Some(next_value(rest, &mut i, "--endpoint-url")?)
+                    }
+                    "--embed" => embed = Some(next_value(rest, &mut i, "--embed")?),
+                    "--no-sync" => no_sync = true,
+                    "--json" => json = true,
+                    other => return Err(format!("Unknown argument for restore: {other}")),
+                }
+                i += 1;
+            }
+            Ok(Command::Restore {
+                dir,
+                from,
+                bucket,
+                prefix,
+                region,
+                endpoint_url,
+                embed,
+                no_sync,
+                json,
+            })
+        }
         "service" => {
             let Some(action) = rest.first().map(String::as_str) else {
                 return Err(
@@ -558,6 +665,9 @@ where
                     let mut dir = None;
                     let mut bin = None;
                     let mut dream_time = DEFAULT_DREAM_TIME.to_string();
+                    let mut backup_time = DEFAULT_BACKUP_TIME.to_string();
+                    let mut backup_sync_interval = DEFAULT_BACKUP_SYNC_INTERVAL.to_string();
+                    let mut with_backup = false;
                     let mut no_enable = false;
                     let mut i = 0;
                     while i < sub_rest.len() {
@@ -571,6 +681,14 @@ where
                             "--dream-time" => {
                                 dream_time = next_value(sub_rest, &mut i, "--dream-time")?;
                             }
+                            "--backup-time" => {
+                                backup_time = next_value(sub_rest, &mut i, "--backup-time")?;
+                            }
+                            "--backup-sync-interval" => {
+                                backup_sync_interval =
+                                    next_value(sub_rest, &mut i, "--backup-sync-interval")?;
+                            }
+                            "--with-backup" => with_backup = true,
                             "--no-enable" => no_enable = true,
                             other => {
                                 return Err(format!(
@@ -584,6 +702,9 @@ where
                         dir,
                         bin,
                         dream_time,
+                        backup_time,
+                        backup_sync_interval,
+                        with_backup,
                         no_enable,
                     }))
                 }
@@ -799,6 +920,11 @@ mod tests {
                 "/usr/local/bin/cortex-md",
                 "--dream-time",
                 "04:15",
+                "--backup-time",
+                "04:45",
+                "--backup-sync-interval",
+                "4h",
+                "--with-backup",
                 "--no-enable"
             ])
             .unwrap(),
@@ -806,8 +932,71 @@ mod tests {
                 dir: Some(PathBuf::from("/tmp/s")),
                 bin: Some(PathBuf::from("/usr/local/bin/cortex-md")),
                 dream_time: "04:15".into(),
+                backup_time: "04:45".into(),
+                backup_sync_interval: "4h".into(),
+                with_backup: true,
                 no_enable: true,
             })
+        );
+
+        assert_eq!(
+            parse_args([
+                "backup",
+                "--dir",
+                "/tmp/b",
+                "--snapshot",
+                "--bucket",
+                "my-bkt",
+                "--prefix",
+                "ctx",
+                "--region",
+                "us-west-2",
+                "--endpoint-url",
+                "https://r2.example.invalid",
+                "--dry-run",
+                "--json"
+            ])
+            .unwrap(),
+            Command::Backup {
+                dir: Some(PathBuf::from("/tmp/b")),
+                snapshot: true,
+                bucket: Some("my-bkt".into()),
+                prefix: Some("ctx".into()),
+                region: Some("us-west-2".into()),
+                endpoint_url: Some("https://r2.example.invalid".into()),
+                dry_run: true,
+                json: true,
+            }
+        );
+
+        assert_eq!(
+            parse_args([
+                "restore",
+                "--dir",
+                "/tmp/r",
+                "--from",
+                "latest-snapshot",
+                "--bucket",
+                "my-bkt",
+                "--prefix",
+                "ctx",
+                "--region",
+                "us-west-2",
+                "--no-sync",
+                "--json"
+            ])
+            .unwrap(),
+            Command::Restore {
+                dir: Some(PathBuf::from("/tmp/r")),
+                from: "latest-snapshot".into(),
+                bucket: Some("my-bkt".into()),
+                prefix: Some("ctx".into()),
+                region: Some("us-west-2".into()),
+                endpoint_url: None,
+                embed: None,
+                no_sync: true,
+                json: true,
+            }
         );
 
         assert_eq!(

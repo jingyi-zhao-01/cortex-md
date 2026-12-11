@@ -243,6 +243,33 @@ impl LocalLogger {
         }));
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn log_backup(
+        &self,
+        mode: &str,
+        bucket: &str,
+        prefix: &str,
+        snapshot_key: Option<&str>,
+        bytes: u64,
+        duration_ms: f64,
+        ok: bool,
+        error: Option<&str>,
+    ) {
+        self.write_event(&json!({
+            "ts_ms": now_epoch_ms(),
+            "event": "backup",
+            "mode": mode,
+            "bucket": bucket,
+            "prefix": prefix,
+            "snapshot_key": snapshot_key,
+            "bytes": bytes,
+            "duration_ms": round3(duration_ms),
+            "ok": ok,
+            "error": error,
+            "rss_kb": read_process_rss_kb(),
+        }));
+    }
+
     pub fn log_error(&self, op: &str, message: &str) {
         self.write_event(&json!({
             "ts_ms": now_epoch_ms(),
@@ -393,6 +420,23 @@ pub fn format_logs_human(events: &[Value]) -> String {
                     "action={action} promoted={promoted} merged={merged} dropped={dropped} archived_noisy={archived} dur={dur:.1}ms"
                 )
             }
+            "backup" => {
+                let mode = ev.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+                let bucket = ev.get("bucket").and_then(|v| v.as_str()).unwrap_or("");
+                let ok = ev.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                let bytes = ev.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                let dur = ev
+                    .get("duration_ms")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let snap = ev
+                    .get("snapshot_key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-");
+                format!(
+                    "mode={mode} ok={ok} bucket={bucket} snapshot={snap} bytes={bytes} dur={dur:.1}ms"
+                )
+            }
             "error" => {
                 let op = ev.get("op").and_then(|v| v.as_str()).unwrap_or("");
                 let msg = ev.get("message").and_then(|v| v.as_str()).unwrap_or("");
@@ -455,6 +499,8 @@ pub struct AuditReport {
     pub memory_snr: MemorySnrReport,
     pub rss_kb: Option<u64>,
     pub vm_hwm_kb: Option<u64>,
+    pub last_backup_ts_ms: Option<i64>,
+    pub last_backup_ok: Option<bool>,
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -481,8 +527,20 @@ pub fn compute_audit(
     let mut algo_sum = 0.0f64;
     let mut used_tokens_vec: Vec<f64> = Vec::new();
     let mut tier_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut last_backup_ts_ms: Option<i64> = None;
+    let mut last_backup_ok: Option<bool> = None;
 
     for ev in &all_events {
+        if ev.get("event").and_then(|v| v.as_str()) == Some("backup") {
+            let ts = ev.get("ts_ms").and_then(|v| v.as_i64());
+            let ok = ev.get("ok").and_then(|v| v.as_bool());
+            if let Some(t) = ts {
+                if last_backup_ts_ms.map(|prev| t >= prev).unwrap_or(true) {
+                    last_backup_ts_ms = Some(t);
+                    last_backup_ok = ok;
+                }
+            }
+        }
         if let Some(cutoff) = cutoff_ms {
             let ts = ev.get("ts_ms").and_then(|v| v.as_i64()).unwrap_or(0);
             if ts < cutoff {
@@ -609,6 +667,8 @@ pub fn compute_audit(
         },
         rss_kb: read_process_rss_kb(),
         vm_hwm_kb: read_process_vm_hwm_kb(),
+        last_backup_ts_ms,
+        last_backup_ok,
     })
 }
 
@@ -664,6 +724,11 @@ pub fn format_audit_human(report: &AuditReport) -> String {
                 item.id, item.title, item.exposes
             ));
         }
+    }
+    match (report.last_backup_ts_ms, report.last_backup_ok) {
+        (Some(ts), Some(ok)) => out.push_str(&format!("Last Backup: ts_ms={ts} ok={ok}\n")),
+        (Some(ts), None) => out.push_str(&format!("Last Backup: ts_ms={ts} ok=unknown\n")),
+        (None, _) => out.push_str("Last Backup: none recorded\n"),
     }
     out.push_str(&format!(
         "Process Memory: VmRSS={:?} KiB | VmHWM={:?} KiB\n",

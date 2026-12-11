@@ -33,9 +33,9 @@ install -Dm755 target/release/cortex-md ~/.local/bin/cortex-md
 cortex-md init
 ```
 
-### 2. Configure Embeddings & Dream LLM (`~/.cortex-md/config.json`)
+### 2. Configure Embeddings, Dream LLM & S3 Backup (`~/.cortex-md/config.json`)
 
-By default, `cortex-md` uses a deterministic, zero-network `LocalHashEmbedder` (256 dims). For cross-lingual (CJK + English + code) semantic recall and nightly `dream` consolidation, configure OpenRouter in `~/.cortex-md/config.json` (never store API keys in `config.json`; keys are always read from environment variables):
+By default, `cortex-md` uses a deterministic, zero-network `LocalHashEmbedder` (256 dims). For cross-lingual (CJK + English + code) semantic recall, nightly `dream` consolidation, and encrypted S3 backup, configure `~/.cortex-md/config.json` (never store API keys or AWS secrets in `config.json`; credentials are always read from environment variables or standard AWS credential files):
 
 ```json
 {
@@ -47,6 +47,16 @@ By default, `cortex-md` uses a deterministic, zero-network `LocalHashEmbedder` (
   "dream": {
     "provider": "openrouter",
     "model": "deepseek/deepseek-v4-flash-latest"
+  },
+  "backup": {
+    "enabled": true,
+    "provider": "s3",
+    "bucket": "your-backup-bucket",
+    "prefix": "cortex-md",
+    "region": "us-west-2",
+    "endpoint_url": null,
+    "sse": "AES256",
+    "snapshot_retention_days": 30
   }
 }
 ```
@@ -55,16 +65,36 @@ Export `OPENROUTER_API_KEY` (or store it in `~/.config/cortex-md/env` with `0600
 
 ### 3. Enable Rootless `systemd --user` Services
 
-Install and enable the always-on shared daemon (`cortex-md.service`) and daily consolidation timer (`cortex-md-dream.timer`) without `sudo`:
+Install and enable the always-on shared daemon (`cortex-md.service`), daily consolidation timer (`cortex-md-dream.timer`), and (when `backup.enabled` is `true` or `--with-backup` is passed) S3 backup timers (`cortex-md-backup.timer` and `cortex-md-backup-sync.timer`) without `sudo`:
 
 ```bash
-cortex-md service install --dir ~/.cortex-md --dream-time 03:30
+cortex-md service install --dir ~/.cortex-md --dream-time 03:30 --backup-time 03:50 --backup-sync-interval 6h
 cortex-md service status --dir ~/.cortex-md
 # To remove user units later (never touches ~/.cortex-md data):
 cortex-md service uninstall
 ```
 
-### 4. MCP Client Configuration
+### 4. S3 Backup & Restore (`backup`, `restore`)
+
+`cortex-md backup` uses the system `aws` CLI + `tar --zstd` (with `.tar.gz` fallback) to keep the Rust binary lightweight (~5 MiB) and supports any S3-compatible endpoint (`endpoint_url` / `CORTEX_MD_BACKUP_ENDPOINT`):
+
+```bash
+# Dry-run without touching AWS
+cortex-md backup --dir ~/.cortex-md --snapshot --dry-run
+
+# Sync Markdown + non-secret config to s3://<bucket>/<prefix>/latest/
+cortex-md backup --dir ~/.cortex-md
+
+# Full backup: sync latest/ + upload AES256 .tar.zst snapshot (with .git history) + prune old snapshots
+cortex-md backup --dir ~/.cortex-md --snapshot --json
+
+# Restore latest snapshot into a fresh directory and rebuild SQLite index
+cortex-md restore --dir /path/to/restored --from latest-snapshot --bucket your-backup-bucket --prefix cortex-md --region us-west-2
+```
+
+Derived SQLite files (`*.sqlite*`), Unix sockets (`*.sock`), and any `*env*` files are always excluded. Latest backup status is surfaced in `cortex-md audit`.
+
+### 5. MCP Client Configuration
 
 Use `cortex-md mcp --shared` so concurrent sessions share the single Unix socket daemon (`~/.cortex-md/.index/cortex.sock`).
 
@@ -95,7 +125,7 @@ args = ["mcp", "--shared", "--idle-secs", "1800"]
 CORTEX_MD_HOME = "/path/to/your/.cortex-md"
 ```
 
-### 5. Daily CLI Workflows (`write`, `recall`, `dream`, `logs`, `audit`)
+### 6. Daily CLI Workflows (`write`, `recall`, `dream`, `logs`, `audit`)
 
 ```bash
 # Write a structured memory entry (omit --direct to stage in inbox/)
@@ -183,6 +213,10 @@ Precedence order:
 2. `CORTEX_MD_HOME` environment variable
 3. `LOCAL_CONTEXT_HOME` environment variable
 4. `~/.cortex-md`
+
+## Online & Multi-Machine Roadmap
+
+See [docs/online-architecture.md](docs/online-architecture.md) for the forward-planning architecture covering Streamable HTTP MCP (`cortex-md serve`), scoped Bearer auth, Tailscale/Cloudflare/k3s deployments, S3 cold-start bootstrap, and latency/RSS budgets.
 
 ## Automated Releases
 

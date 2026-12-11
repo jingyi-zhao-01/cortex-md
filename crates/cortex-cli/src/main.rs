@@ -5,6 +5,10 @@ use std::process::{self, Command as ProcessCommand, Stdio};
 use std::sync::Arc;
 
 use cortex_cli::backend::{ContextBackend, RecallParams, WriteParams};
+use cortex_cli::backup::{
+    format_backup_human, format_restore_human, run_backup, run_restore, BackupCliOverrides,
+    BackupOptions, RestoreOptions,
+};
 use cortex_cli::cli::{
     help_text, parse_args, resolve_data_dir, version_text, Command, ServiceAction,
 };
@@ -280,15 +284,96 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
+        Command::Backup {
+            dir,
+            snapshot,
+            bucket,
+            prefix,
+            region,
+            endpoint_url,
+            dry_run,
+            json,
+        } => {
+            let data_dir = resolve_data_dir(dir.as_deref());
+            let res = run_backup(
+                &data_dir,
+                &BackupOptions {
+                    snapshot,
+                    dry_run,
+                    overrides: BackupCliOverrides {
+                        bucket,
+                        prefix,
+                        region,
+                        endpoint_url,
+                    },
+                },
+            )?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+            } else {
+                print!("{}", format_backup_human(&res));
+            }
+            Ok(())
+        }
+        Command::Restore {
+            dir,
+            from,
+            bucket,
+            prefix,
+            region,
+            endpoint_url,
+            embed,
+            no_sync,
+            json,
+        } => {
+            let data_dir = resolve_data_dir(dir.as_deref());
+            let res = run_restore(
+                &data_dir,
+                &RestoreOptions {
+                    from,
+                    no_sync,
+                    embed,
+                    overrides: BackupCliOverrides {
+                        bucket,
+                        prefix,
+                        region,
+                        endpoint_url,
+                    },
+                },
+            )?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+            } else {
+                print!("{}", format_restore_human(&res));
+            }
+            Ok(())
+        }
         Command::Service(action) => match action {
             ServiceAction::Install {
                 dir,
                 bin,
                 dream_time,
+                backup_time,
+                backup_sync_interval,
+                with_backup,
                 no_enable,
             } => {
                 let data_dir = resolve_data_dir(dir.as_deref());
-                let res = install_service(&data_dir, bin.as_deref(), &dream_time, !no_enable)?;
+                let res = install_service(
+                    &data_dir,
+                    bin.as_deref(),
+                    &dream_time,
+                    &backup_time,
+                    &backup_sync_interval,
+                    with_backup,
+                    !no_enable,
+                )?;
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?

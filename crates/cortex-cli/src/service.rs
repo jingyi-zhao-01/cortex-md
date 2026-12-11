@@ -8,18 +8,28 @@ use std::process::Command as ProcessCommand;
 
 use serde::{Deserialize, Serialize};
 
+use crate::backup::is_backup_enabled_in_config;
 use crate::daemon::default_socket_path;
 
 pub const DEFAULT_DREAM_TIME: &str = "03:30";
+pub const DEFAULT_BACKUP_TIME: &str = "03:50";
+pub const DEFAULT_BACKUP_SYNC_INTERVAL: &str = "6h";
 pub const SERVICE_UNIT_NAME: &str = "cortex-md.service";
 pub const DREAM_SERVICE_UNIT_NAME: &str = "cortex-md-dream.service";
 pub const DREAM_TIMER_UNIT_NAME: &str = "cortex-md-dream.timer";
+pub const BACKUP_SERVICE_UNIT_NAME: &str = "cortex-md-backup.service";
+pub const BACKUP_TIMER_UNIT_NAME: &str = "cortex-md-backup.timer";
+pub const BACKUP_SYNC_SERVICE_UNIT_NAME: &str = "cortex-md-backup-sync.service";
+pub const BACKUP_SYNC_TIMER_UNIT_NAME: &str = "cortex-md-backup-sync.timer";
 
 #[derive(Debug, Clone)]
 pub struct ServiceInstallOptions {
     pub data_dir: PathBuf,
     pub bin_path: PathBuf,
     pub dream_time: String,
+    pub backup_time: String,
+    pub backup_sync_interval: String,
+    pub with_backup: bool,
     pub enable: bool,
     pub config_dir: PathBuf,
     pub unit_dir: PathBuf,
@@ -34,6 +44,9 @@ pub struct ServiceInstallResult {
     pub units_written: Vec<String>,
     pub enabled: bool,
     pub dream_time: String,
+    pub backup_enabled: bool,
+    pub backup_time: Option<String>,
+    pub backup_sync_calendar: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +66,14 @@ pub struct ServiceStatusResult {
     pub daemon: UnitStatus,
     pub dream_timer: UnitStatus,
     pub dream_next_trigger: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup_timer: Option<UnitStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup_next_trigger: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup_sync_timer: Option<UnitStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup_sync_next_trigger: Option<String>,
     pub daemon_pid: Option<u32>,
     pub daemon_rss_kb: Option<u64>,
 }
@@ -83,30 +104,71 @@ pub fn default_systemd_user_dir() -> Result<PathBuf, String> {
         .join("user"))
 }
 
-pub fn validate_dream_time(hhmm: &str) -> Result<String, String> {
+pub fn validate_hhmm(hhmm: &str, flag: &str) -> Result<String, String> {
     let trimmed = hhmm.trim();
     let Some((h_str, m_str)) = trimmed.split_once(':') else {
         return Err(format!(
-            "Invalid --dream-time '{hhmm}': expected HH:MM (24-hour format)"
+            "Invalid {flag} '{hhmm}': expected HH:MM (24-hour format)"
         ));
     };
     if h_str.len() != 2 || m_str.len() != 2 {
         return Err(format!(
-            "Invalid --dream-time '{hhmm}': expected HH:MM (two digits each)"
+            "Invalid {flag} '{hhmm}': expected HH:MM (two digits each)"
         ));
     }
     let hour: u8 = h_str
         .parse()
-        .map_err(|_| format!("Invalid hour in --dream-time '{hhmm}'"))?;
+        .map_err(|_| format!("Invalid hour in {flag} '{hhmm}'"))?;
     let minute: u8 = m_str
         .parse()
-        .map_err(|_| format!("Invalid minute in --dream-time '{hhmm}'"))?;
+        .map_err(|_| format!("Invalid minute in {flag} '{hhmm}'"))?;
     if hour > 23 || minute > 59 {
         return Err(format!(
-            "Invalid --dream-time '{hhmm}': hour must be 00-23 and minute 00-59"
+            "Invalid {flag} '{hhmm}': hour must be 00-23 and minute 00-59"
         ));
     }
     Ok(format!("{hour:02}:{minute:02}"))
+}
+
+pub fn validate_dream_time(hhmm: &str) -> Result<String, String> {
+    validate_hhmm(hhmm, "--dream-time")
+}
+
+/// Converts a human interval such as `"6h"` or `"30m"` (or a raw `OnCalendar` string)
+/// into a systemd `OnCalendar=` expression.
+pub fn parse_backup_sync_calendar(interval: &str) -> Result<String, String> {
+    let trimmed = interval.trim();
+    if trimmed.is_empty() {
+        return Err("Invalid --backup-sync-interval: cannot be empty".to_string());
+    }
+    if trimmed.contains(':') {
+        return Ok(trimmed.to_string());
+    }
+    if let Some(h_str) = trimmed.strip_suffix('h') {
+        let hours: u8 = h_str.parse().map_err(|_| {
+            format!("Invalid --backup-sync-interval '{interval}': expected e.g. 6h or 30m")
+        })?;
+        if hours == 0 || hours > 24 {
+            return Err(format!(
+                "Invalid --backup-sync-interval '{interval}': hours must be 1..=24"
+            ));
+        }
+        return Ok(format!("00/{hours}:15:00"));
+    }
+    if let Some(m_str) = trimmed.strip_suffix('m') {
+        let mins: u8 = m_str.parse().map_err(|_| {
+            format!("Invalid --backup-sync-interval '{interval}': expected e.g. 6h or 30m")
+        })?;
+        if mins == 0 || mins > 59 {
+            return Err(format!(
+                "Invalid --backup-sync-interval '{interval}': minutes must be 1..=59"
+            ));
+        }
+        return Ok(format!("*:00/{mins}:00"));
+    }
+    Err(format!(
+        "Invalid --backup-sync-interval '{interval}': expected <N>h, <N>m, or systemd OnCalendar"
+    ))
 }
 
 fn quote_systemd_arg(path: &Path) -> String {
@@ -167,6 +229,70 @@ OnCalendar=*-*-* {dream_time}:00\n\
 Persistent=true\n\
 RandomizedDelaySec=10m\n\
 Unit={DREAM_SERVICE_UNIT_NAME}\n\
+\n\
+[Install]\n\
+WantedBy=timers.target\n"
+    )
+}
+
+pub fn render_backup_service_unit(bin_path: &Path, data_dir: &Path) -> String {
+    let bin = quote_systemd_arg(bin_path);
+    let dir = quote_systemd_arg(data_dir);
+    format!(
+        "[Unit]\n\
+Description=cortex-md daily S3 snapshot backup\n\
+After=network-online.target\n\
+\n\
+[Service]\n\
+Type=oneshot\n\
+EnvironmentFile=-%h/.config/cortex-md/env\n\
+ExecStart={bin} backup --dir {dir} --snapshot\n\
+MemoryMax=512M\n"
+    )
+}
+
+pub fn render_backup_timer_unit(backup_time: &str) -> String {
+    format!(
+        "[Unit]\n\
+Description=Run cortex-md daily S3 snapshot backup\n\
+\n\
+[Timer]\n\
+OnCalendar=*-*-* {backup_time}:00\n\
+Persistent=true\n\
+RandomizedDelaySec=10m\n\
+Unit={BACKUP_SERVICE_UNIT_NAME}\n\
+\n\
+[Install]\n\
+WantedBy=timers.target\n"
+    )
+}
+
+pub fn render_backup_sync_service_unit(bin_path: &Path, data_dir: &Path) -> String {
+    let bin = quote_systemd_arg(bin_path);
+    let dir = quote_systemd_arg(data_dir);
+    format!(
+        "[Unit]\n\
+Description=cortex-md periodic S3 latest/ backup sync\n\
+After=network-online.target\n\
+\n\
+[Service]\n\
+Type=oneshot\n\
+EnvironmentFile=-%h/.config/cortex-md/env\n\
+ExecStart={bin} backup --dir {dir}\n\
+MemoryMax=256M\n"
+    )
+}
+
+pub fn render_backup_sync_timer_unit(calendar: &str) -> String {
+    format!(
+        "[Unit]\n\
+Description=Run cortex-md periodic S3 latest/ backup sync\n\
+\n\
+[Timer]\n\
+OnCalendar={calendar}\n\
+Persistent=true\n\
+RandomizedDelaySec=5m\n\
+Unit={BACKUP_SYNC_SERVICE_UNIT_NAME}\n\
 \n\
 [Install]\n\
 WantedBy=timers.target\n"
@@ -271,20 +397,48 @@ pub fn install_service_with_key(
     openrouter_key: Option<&str>,
 ) -> Result<ServiceInstallResult, String> {
     let dream_time = validate_dream_time(&opts.dream_time)?;
+    let backup_enabled = opts.with_backup || is_backup_enabled_in_config(&opts.data_dir);
+    let (backup_time, backup_sync_calendar) = if backup_enabled {
+        (
+            Some(validate_hhmm(&opts.backup_time, "--backup-time")?),
+            Some(parse_backup_sync_calendar(&opts.backup_sync_interval)?),
+        )
+    } else {
+        (None, None)
+    };
+
     let (env_file, env_file_created) = ensure_env_file(&opts.config_dir, openrouter_key)?;
 
     fs::create_dir_all(&opts.unit_dir)
         .map_err(|e| format!("Failed to create {}: {e}", opts.unit_dir.display()))?;
 
-    let daemon_unit = render_daemon_service_unit(&opts.bin_path, &opts.data_dir);
-    let dream_service_unit = render_dream_service_unit(&opts.bin_path, &opts.data_dir);
-    let dream_timer_unit = render_dream_timer_unit(&dream_time);
-
-    let units = [
-        (SERVICE_UNIT_NAME, daemon_unit),
-        (DREAM_SERVICE_UNIT_NAME, dream_service_unit),
-        (DREAM_TIMER_UNIT_NAME, dream_timer_unit),
+    let mut units: Vec<(&str, String)> = vec![
+        (
+            SERVICE_UNIT_NAME,
+            render_daemon_service_unit(&opts.bin_path, &opts.data_dir),
+        ),
+        (
+            DREAM_SERVICE_UNIT_NAME,
+            render_dream_service_unit(&opts.bin_path, &opts.data_dir),
+        ),
+        (DREAM_TIMER_UNIT_NAME, render_dream_timer_unit(&dream_time)),
     ];
+
+    if let (Some(bt), Some(cal)) = (&backup_time, &backup_sync_calendar) {
+        units.push((
+            BACKUP_SERVICE_UNIT_NAME,
+            render_backup_service_unit(&opts.bin_path, &opts.data_dir),
+        ));
+        units.push((BACKUP_TIMER_UNIT_NAME, render_backup_timer_unit(bt)));
+        units.push((
+            BACKUP_SYNC_SERVICE_UNIT_NAME,
+            render_backup_sync_service_unit(&opts.bin_path, &opts.data_dir),
+        ));
+        units.push((
+            BACKUP_SYNC_TIMER_UNIT_NAME,
+            render_backup_sync_timer_unit(cal),
+        ));
+    }
 
     let mut written = Vec::with_capacity(units.len());
     for (name, content) in &units {
@@ -296,7 +450,12 @@ pub fn install_service_with_key(
 
     if opts.enable {
         run_systemctl(&["daemon-reload"])?;
-        run_systemctl(&["enable", "--now", SERVICE_UNIT_NAME, DREAM_TIMER_UNIT_NAME])?;
+        let mut enable_args = vec!["enable", "--now", SERVICE_UNIT_NAME, DREAM_TIMER_UNIT_NAME];
+        if backup_enabled {
+            enable_args.push(BACKUP_TIMER_UNIT_NAME);
+            enable_args.push(BACKUP_SYNC_TIMER_UNIT_NAME);
+        }
+        run_systemctl(&enable_args)?;
     }
 
     Ok(ServiceInstallResult {
@@ -307,6 +466,9 @@ pub fn install_service_with_key(
         units_written: written,
         enabled: opts.enable,
         dream_time,
+        backup_enabled,
+        backup_time,
+        backup_sync_calendar,
     })
 }
 
@@ -314,6 +476,9 @@ pub fn install_service(
     data_dir: &Path,
     bin_override: Option<&Path>,
     dream_time: &str,
+    backup_time: &str,
+    backup_sync_interval: &str,
+    with_backup: bool,
     enable: bool,
 ) -> Result<ServiceInstallResult, String> {
     let bin_path = match bin_override {
@@ -325,12 +490,42 @@ pub fn install_service(
         data_dir: data_dir.to_path_buf(),
         bin_path,
         dream_time: dream_time.to_string(),
+        backup_time: backup_time.to_string(),
+        backup_sync_interval: backup_sync_interval.to_string(),
+        with_backup,
         enable,
         config_dir: default_config_dir()?,
         unit_dir: default_systemd_user_dir()?,
     };
     let openrouter_key = env::var("OPENROUTER_API_KEY").ok();
     install_service_with_key(&opts, openrouter_key.as_deref())
+}
+
+fn query_timer_next_trigger(unit: &str) -> Option<String> {
+    let next_raw =
+        query_systemctl_state(&["show", unit, "--property=NextElapseUSecRealtime", "--value"]);
+    if next_raw.is_empty() || next_raw == "n/a" || next_raw == "unavailable" {
+        None
+    } else {
+        Some(next_raw)
+    }
+}
+
+fn query_optional_timer_status(
+    unit_dir: Option<&Path>,
+    unit: &str,
+) -> (Option<UnitStatus>, Option<String>) {
+    let exists = unit_dir.map(|d| d.join(unit).exists()).unwrap_or(false);
+    if !exists {
+        return (None, None);
+    }
+    let status = UnitStatus {
+        name: unit.to_string(),
+        active: query_systemctl_state(&["is-active", unit]),
+        enabled: query_systemctl_state(&["is-enabled", unit]),
+    };
+    let next = query_timer_next_trigger(unit);
+    (Some(status), next)
 }
 
 pub fn service_status(data_dir: &Path) -> ServiceStatusResult {
@@ -349,19 +544,13 @@ pub fn service_status(data_dir: &Path) -> ServiceStatusResult {
         active: query_systemctl_state(&["is-active", DREAM_TIMER_UNIT_NAME]),
         enabled: query_systemctl_state(&["is-enabled", DREAM_TIMER_UNIT_NAME]),
     };
+    let dream_next_trigger = query_timer_next_trigger(DREAM_TIMER_UNIT_NAME);
 
-    let next_raw = query_systemctl_state(&[
-        "show",
-        DREAM_TIMER_UNIT_NAME,
-        "--property=NextElapseUSecRealtime",
-        "--value",
-    ]);
-    let dream_next_trigger =
-        if next_raw.is_empty() || next_raw == "n/a" || next_raw == "unavailable" {
-            None
-        } else {
-            Some(next_raw)
-        };
+    let unit_dir = default_systemd_user_dir().ok();
+    let (backup_timer, backup_next_trigger) =
+        query_optional_timer_status(unit_dir.as_deref(), BACKUP_TIMER_UNIT_NAME);
+    let (backup_sync_timer, backup_sync_next_trigger) =
+        query_optional_timer_status(unit_dir.as_deref(), BACKUP_SYNC_TIMER_UNIT_NAME);
 
     let pid_raw =
         query_systemctl_state(&["show", SERVICE_UNIT_NAME, "--property=MainPID", "--value"]);
@@ -377,6 +566,10 @@ pub fn service_status(data_dir: &Path) -> ServiceStatusResult {
         daemon,
         dream_timer,
         dream_next_trigger,
+        backup_timer,
+        backup_next_trigger,
+        backup_sync_timer,
+        backup_sync_next_trigger,
         daemon_pid,
         daemon_rss_kb,
     }
@@ -387,7 +580,14 @@ pub fn uninstall_service_in_dir(
     run_systemd: bool,
 ) -> Result<ServiceUninstallResult, String> {
     if run_systemd {
-        let _ = run_systemctl(&["disable", "--now", SERVICE_UNIT_NAME, DREAM_TIMER_UNIT_NAME]);
+        let _ = run_systemctl(&[
+            "disable",
+            "--now",
+            SERVICE_UNIT_NAME,
+            DREAM_TIMER_UNIT_NAME,
+            BACKUP_TIMER_UNIT_NAME,
+            BACKUP_SYNC_TIMER_UNIT_NAME,
+        ]);
     }
 
     let mut removed = Vec::new();
@@ -395,6 +595,10 @@ pub fn uninstall_service_in_dir(
         SERVICE_UNIT_NAME,
         DREAM_SERVICE_UNIT_NAME,
         DREAM_TIMER_UNIT_NAME,
+        BACKUP_SERVICE_UNIT_NAME,
+        BACKUP_TIMER_UNIT_NAME,
+        BACKUP_SYNC_SERVICE_UNIT_NAME,
+        BACKUP_SYNC_TIMER_UNIT_NAME,
     ] {
         let path = unit_dir.join(name);
         if path.exists() {
@@ -436,6 +640,24 @@ pub fn format_service_status_human(status: &ServiceStatusResult) -> String {
     ));
     if let Some(next) = &status.dream_next_trigger {
         out.push_str(&format!("  dream next trigger:      {next}\n"));
+    }
+    if let Some(bt) = &status.backup_timer {
+        out.push_str(&format!(
+            "  {:<28} active={:<10} enabled={}\n",
+            bt.name, bt.active, bt.enabled
+        ));
+    }
+    if let Some(next) = &status.backup_next_trigger {
+        out.push_str(&format!("  backup next trigger:     {next}\n"));
+    }
+    if let Some(bst) = &status.backup_sync_timer {
+        out.push_str(&format!(
+            "  {:<28} active={:<10} enabled={}\n",
+            bst.name, bst.active, bst.enabled
+        ));
+    }
+    if let Some(next) = &status.backup_sync_next_trigger {
+        out.push_str(&format!("  backup-sync next:        {next}\n"));
     }
     out.push_str(&format!(
         "  socket:                  {} (exists={}, alive={})\n",
@@ -508,6 +730,9 @@ mod tests {
             data_dir: data_dir.clone(),
             bin_path: bin_path.clone(),
             dream_time: "03:30".to_string(),
+            backup_time: DEFAULT_BACKUP_TIME.to_string(),
+            backup_sync_interval: DEFAULT_BACKUP_SYNC_INTERVAL.to_string(),
+            with_backup: false,
             enable: false,
             config_dir: config_dir.clone(),
             unit_dir: unit_dir.clone(),
@@ -579,5 +804,55 @@ mod tests {
             data_dir.join("keep.md").exists(),
             "uninstall must never touch data_dir"
         );
+    }
+
+    #[test]
+    fn test_service_install_with_backup_generates_and_removes_backup_units() {
+        let tmp = TempDirGuard::new("install-backup");
+        let data_dir = tmp.path.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(
+            data_dir.join("config.json"),
+            r#"{"backup":{"enabled":true,"bucket":"test-bucket"}}"#,
+        )
+        .unwrap();
+        let config_dir = tmp.path.join("config-cortex");
+        let unit_dir = tmp.path.join("systemd-user");
+        let bin_path = PathBuf::from("/usr/local/bin/cortex-md");
+
+        let opts = ServiceInstallOptions {
+            data_dir: data_dir.clone(),
+            bin_path: bin_path.clone(),
+            dream_time: "03:30".to_string(),
+            backup_time: "03:50".to_string(),
+            backup_sync_interval: "6h".to_string(),
+            with_backup: false,
+            enable: false,
+            config_dir,
+            unit_dir: unit_dir.clone(),
+        };
+
+        let res = install_service_with_key(&opts, None).expect("install with backup");
+        assert!(res.backup_enabled);
+        assert_eq!(res.units_written.len(), 7);
+        assert_eq!(res.backup_time.as_deref(), Some("03:50"));
+        assert_eq!(res.backup_sync_calendar.as_deref(), Some("00/6:15:00"));
+
+        let backup_svc = fs::read_to_string(unit_dir.join(BACKUP_SERVICE_UNIT_NAME)).unwrap();
+        assert!(backup_svc.contains("backup --dir"));
+        assert!(backup_svc.contains("--snapshot"));
+
+        let backup_timer = fs::read_to_string(unit_dir.join(BACKUP_TIMER_UNIT_NAME)).unwrap();
+        assert!(backup_timer.contains("OnCalendar=*-*-* 03:50:00"));
+        assert!(backup_timer.contains("RandomizedDelaySec=10m"));
+
+        let sync_timer = fs::read_to_string(unit_dir.join(BACKUP_SYNC_TIMER_UNIT_NAME)).unwrap();
+        assert!(sync_timer.contains("OnCalendar=00/6:15:00"));
+        assert!(sync_timer.contains("RandomizedDelaySec=5m"));
+
+        let unres = uninstall_service_in_dir(&unit_dir, false).expect("uninstall all 7");
+        assert_eq!(unres.removed_units.len(), 7);
+        assert!(!unit_dir.join(BACKUP_TIMER_UNIT_NAME).exists());
+        assert!(!unit_dir.join(BACKUP_SYNC_TIMER_UNIT_NAME).exists());
     }
 }
