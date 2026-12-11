@@ -7,6 +7,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
+pub const DB_UPSERT_CHUNK_SIZE: usize = 1000;
+
 pub struct ContextDb {
     conn: Connection,
 }
@@ -85,46 +87,176 @@ impl ContextDb {
     }
 
     pub fn upsert_doc(&mut self, doc: &StoredDoc) -> Result<(), String> {
-        let tx = self
-            .conn
-            .transaction()
-            .map_err(|e| format!("failed to begin upsert tx: {e}"))?;
-        upsert_doc_in_tx(&tx, doc)?;
-        tx.commit()
-            .map_err(|e| format!("failed to commit upsert tx: {e}"))
+        self.upsert_docs_batch(std::slice::from_ref(doc))
     }
 
     pub fn upsert_docs_batch(&mut self, docs: &[StoredDoc]) -> Result<(), String> {
         if docs.is_empty() {
             return Ok(());
         }
-        let tx = self
-            .conn
-            .transaction()
-            .map_err(|e| format!("failed to begin batch upsert tx: {e}"))?;
-        for doc in docs {
-            upsert_doc_in_tx(&tx, doc)?;
+        for chunk in docs.chunks(DB_UPSERT_CHUNK_SIZE) {
+            let tx = self
+                .conn
+                .transaction()
+                .map_err(|e| format!("failed to begin batch upsert tx: {e}"))?;
+            {
+                let mut select_rowid = tx
+                    .prepare_cached("SELECT rowid FROM docs WHERE id = ?1")
+                    .map_err(|e| format!("failed to prepare select rowid: {e}"))?;
+                let mut upsert_doc = tx
+                    .prepare_cached(
+                        "INSERT OR REPLACE INTO docs (
+                            id, uri, domain, category, title, l0, l1, l2, tags_json,
+                            tokens_uri, tokens_l0, tokens_l1, tokens_l2,
+                            content_hash, embed_model, embedding, created_at_ms, updated_at_ms
+                         ) VALUES (
+                            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+                            ?10, ?11, ?12, ?13,
+                            ?14, ?15, ?16, ?17, ?18
+                         )",
+                    )
+                    .map_err(|e| format!("failed to prepare upsert doc: {e}"))?;
+                let mut check_fts_rowid = tx
+                    .prepare_cached("SELECT 1 FROM docs_fts WHERE rowid = ?1 AND doc_id = ?2")
+                    .map_err(|e| format!("failed to prepare check fts rowid: {e}"))?;
+                let mut del_fts_rowid = tx
+                    .prepare_cached("DELETE FROM docs_fts WHERE rowid = ?1")
+                    .map_err(|e| format!("failed to prepare delete fts by rowid: {e}"))?;
+                let mut del_fts_doc_id = tx
+                    .prepare_cached("DELETE FROM docs_fts WHERE doc_id = ?1")
+                    .map_err(|e| format!("failed to prepare delete fts by doc_id: {e}"))?;
+                let mut check_fts_occupied = tx
+                    .prepare_cached("SELECT 1 FROM docs_fts WHERE rowid = ?1")
+                    .map_err(|e| format!("failed to prepare check fts occupied: {e}"))?;
+                let mut ins_fts_rowid = tx
+                    .prepare_cached(
+                        "INSERT INTO docs_fts (rowid, doc_id, domain, title, l0, l1, l2, tags)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    )
+                    .map_err(|e| format!("failed to prepare insert fts with rowid: {e}"))?;
+                let mut ins_fts_auto = tx
+                    .prepare_cached(
+                        "INSERT INTO docs_fts (doc_id, domain, title, l0, l1, l2, tags)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    )
+                    .map_err(|e| format!("failed to prepare insert fts auto: {e}"))?;
+
+                for doc in chunk {
+                    let old_rowid: Option<i64> = select_rowid
+                        .query_row(params![doc.id], |r| r.get(0))
+                        .optional()
+                        .map_err(|e| format!("failed to query existing rowid for {}: {e}", doc.id))?;
+
+                    if let Some(rid) = old_rowid {
+                        let matched: Option<i64> = check_fts_rowid
+                            .query_row(params![rid, doc.id], |r| r.get(0))
+                            .optional()
+                            .map_err(|e| format!("failed to check fts rowid for {}: {e}", doc.id))?;
+                        if matched.is_some() {
+                            del_fts_rowid
+                                .execute(params![rid])
+                                .map_err(|e| format!("failed to delete old fts rowid for {}: {e}", doc.id))?;
+                        } else {
+                            del_fts_doc_id
+                                .execute(params![doc.id])
+                                .map_err(|e| format!("failed to delete old fts row for {}: {e}", doc.id))?;
+                        }
+                    }
+
+                    let tags_json = serde_json::to_string(&doc.tags)
+                        .map_err(|e| format!("failed to serialize tags for {}: {e}", doc.id))?;
+                    let emb_blob: Option<Vec<u8>> = doc.embedding.as_deref().map(encode_f32_le);
+
+                    upsert_doc
+                        .execute(params![
+                            doc.id,
+                            doc.uri,
+                            doc.domain,
+                            doc.category,
+                            doc.title,
+                            doc.l0,
+                            doc.l1,
+                            doc.l2,
+                            tags_json,
+                            doc.tokens.uri as i64,
+                            doc.tokens.l0 as i64,
+                            doc.tokens.l1 as i64,
+                            doc.tokens.l2 as i64,
+                            doc.content_hash,
+                            doc.embed_model,
+                            emb_blob,
+                            doc.created_at_ms,
+                            doc.updated_at_ms,
+                        ])
+                        .map_err(|e| format!("failed to upsert doc {}: {e}", doc.id))?;
+
+                    let new_rowid = tx.last_insert_rowid();
+
+                    let fts_title = prepare_fts_text(&doc.title);
+                    let fts_l0 = prepare_fts_text(&doc.l0);
+                    let fts_l1 = prepare_fts_text(&doc.l1);
+                    let fts_l2 = prepare_fts_text(&doc.l2);
+                    let fts_tags = prepare_fts_text(&doc.tags.join(" "));
+
+                    let occupied: Option<i64> = check_fts_occupied
+                        .query_row(params![new_rowid], |r| r.get(0))
+                        .optional()
+                        .map_err(|e| format!("failed to check fts slot for {}: {e}", doc.id))?;
+
+                    if occupied.is_none() {
+                        ins_fts_rowid
+                            .execute(params![
+                                new_rowid,
+                                doc.id,
+                                doc.domain,
+                                fts_title,
+                                fts_l0,
+                                fts_l1,
+                                fts_l2,
+                                fts_tags
+                            ])
+                            .map_err(|e| format!("failed to insert fts row for {}: {e}", doc.id))?;
+                    } else {
+                        ins_fts_auto
+                            .execute(params![
+                                doc.id,
+                                doc.domain,
+                                fts_title,
+                                fts_l0,
+                                fts_l1,
+                                fts_l2,
+                                fts_tags
+                            ])
+                            .map_err(|e| format!("failed to insert fts row for {}: {e}", doc.id))?;
+                    }
+                }
+            }
+            tx.commit()
+                .map_err(|e| format!("failed to commit batch upsert tx: {e}"))?;
         }
-        tx.commit()
-            .map_err(|e| format!("failed to commit batch upsert tx: {e}"))
+        Ok(())
     }
 
     pub fn delete_missing(&mut self, valid_ids: &HashSet<String>) -> Result<usize, String> {
-        let existing_ids: Vec<String> = {
+        self.delete_missing_batch(valid_ids)
+    }
+
+    pub fn delete_missing_batch(&mut self, valid_ids: &HashSet<String>) -> Result<usize, String> {
+        let existing_rows: Vec<(String, i64)> = {
             let mut stmt = self
                 .conn
-                .prepare("SELECT id FROM docs")
+                .prepare("SELECT id, rowid FROM docs")
                 .map_err(|e| format!("failed to prepare existing id query: {e}"))?;
             let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
                 .map_err(|e| format!("failed to query existing ids: {e}"))?;
             rows.collect::<Result<Vec<_>, _>>()
                 .map_err(|e| format!("failed to collect existing ids: {e}"))?
         };
 
-        let to_delete: Vec<String> = existing_ids
+        let to_delete: Vec<(String, i64)> = existing_rows
             .into_iter()
-            .filter(|id| !valid_ids.contains(id))
+            .filter(|(id, _)| !valid_ids.contains(id))
             .collect();
 
         if to_delete.is_empty() {
@@ -134,26 +266,42 @@ impl ContextDb {
         let tx = self
             .conn
             .transaction()
-            .map_err(|e| format!("failed to begin delete_missing tx: {e}"))?;
+            .map_err(|e| format!("failed to begin delete_missing_batch tx: {e}"))?;
 
         {
             let mut del_doc = tx
-                .prepare("DELETE FROM docs WHERE id = ?1")
+                .prepare_cached("DELETE FROM docs WHERE id = ?1")
                 .map_err(|e| format!("failed to prepare delete doc: {e}"))?;
-            let mut del_fts = tx
-                .prepare("DELETE FROM docs_fts WHERE doc_id = ?1")
+            let mut check_fts_rowid = tx
+                .prepare_cached("SELECT 1 FROM docs_fts WHERE rowid = ?1 AND doc_id = ?2")
+                .map_err(|e| format!("failed to prepare check fts rowid: {e}"))?;
+            let mut del_fts_rowid = tx
+                .prepare_cached("DELETE FROM docs_fts WHERE rowid = ?1")
+                .map_err(|e| format!("failed to prepare delete fts by rowid: {e}"))?;
+            let mut del_fts_doc_id = tx
+                .prepare_cached("DELETE FROM docs_fts WHERE doc_id = ?1")
                 .map_err(|e| format!("failed to prepare delete fts: {e}"))?;
             let mut del_acc = tx
-                .prepare("DELETE FROM access_log WHERE doc_id = ?1")
+                .prepare_cached("DELETE FROM access_log WHERE doc_id = ?1")
                 .map_err(|e| format!("failed to prepare delete access_log: {e}"))?;
 
-            for id in &to_delete {
+            for (id, rid) in &to_delete {
                 del_doc
                     .execute(params![id])
                     .map_err(|e| format!("failed to delete doc {id}: {e}"))?;
-                del_fts
-                    .execute(params![id])
-                    .map_err(|e| format!("failed to delete fts {id}: {e}"))?;
+                let matched: Option<i64> = check_fts_rowid
+                    .query_row(params![rid, id], |r| r.get(0))
+                    .optional()
+                    .map_err(|e| format!("failed to check fts rowid {id}: {e}"))?;
+                if matched.is_some() {
+                    del_fts_rowid
+                        .execute(params![rid])
+                        .map_err(|e| format!("failed to delete fts rowid {id}: {e}"))?;
+                } else {
+                    del_fts_doc_id
+                        .execute(params![id])
+                        .map_err(|e| format!("failed to delete fts {id}: {e}"))?;
+                }
                 del_acc
                     .execute(params![id])
                     .map_err(|e| format!("failed to delete access_log {id}: {e}"))?;
@@ -161,7 +309,7 @@ impl ContextDb {
         }
 
         tx.commit()
-            .map_err(|e| format!("failed to commit delete_missing tx: {e}"))?;
+            .map_err(|e| format!("failed to commit delete_missing_batch tx: {e}"))?;
         Ok(to_delete.len())
     }
 
@@ -250,6 +398,69 @@ impl ContextDb {
             map.insert(id, pair);
         }
         Ok(map)
+    }
+
+    /// Returns `id -> (content_hash, embed_model, domain)` for incremental sync.
+    pub fn get_doc_meta_for_sync(&self) -> Result<HashMap<String, (String, String, String)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, content_hash, embed_model, domain FROM docs")
+            .map_err(|e| format!("failed to prepare get_doc_meta_for_sync: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ),
+                ))
+            })
+            .map_err(|e| format!("failed to query get_doc_meta_for_sync: {e}"))?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (id, triple) = row.map_err(|e| format!("failed to read doc meta row: {e}"))?;
+            map.insert(id, triple);
+        }
+        Ok(map)
+    }
+
+    /// Lightweight query for rendering domain `INDEX.md` without loading `l1`, `l2`, or `embedding` BLOBs.
+    pub fn get_domain_index_docs(&self, domain: &str) -> Result<Vec<StoredDoc>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, uri, domain, category, title, l0, tags_json, created_at_ms, updated_at_ms
+                 FROM docs WHERE domain = ?1 ORDER BY updated_at_ms DESC, id ASC",
+            )
+            .map_err(|e| format!("failed to prepare get_domain_index_docs: {e}"))?;
+        let rows = stmt
+            .query_map(params![domain], |row| {
+                let tags_json: String = row.get(6)?;
+                let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+                Ok(StoredDoc {
+                    id: row.get(0)?,
+                    uri: row.get(1)?,
+                    domain: row.get(2)?,
+                    category: row.get(3)?,
+                    title: row.get(4)?,
+                    l0: row.get(5)?,
+                    l1: String::new(),
+                    l2: String::new(),
+                    tags,
+                    tokens: StoredTierTokens::default(),
+                    content_hash: String::new(),
+                    embed_model: String::new(),
+                    embedding: None,
+                    created_at_ms: row.get(7)?,
+                    updated_at_ms: row.get(8)?,
+                    accesses: Vec::new(),
+                })
+            })
+            .map_err(|e| format!("failed to query get_domain_index_docs: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("failed to read get_domain_index_docs: {e}"))
     }
 
     pub fn search_bm25(
@@ -609,71 +820,6 @@ impl ContextDb {
         }
         Ok(out)
     }
-}
-
-fn upsert_doc_in_tx(tx: &rusqlite::Transaction<'_>, doc: &StoredDoc) -> Result<(), String> {
-    let tags_json = serde_json::to_string(&doc.tags)
-        .map_err(|e| format!("failed to serialize tags for {}: {e}", doc.id))?;
-    let emb_blob: Option<Vec<u8>> = doc.embedding.as_deref().map(encode_f32_le);
-
-    tx.execute(
-        "INSERT OR REPLACE INTO docs (
-            id, uri, domain, category, title, l0, l1, l2, tags_json,
-            tokens_uri, tokens_l0, tokens_l1, tokens_l2,
-            content_hash, embed_model, embedding, created_at_ms, updated_at_ms
-         ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
-            ?10, ?11, ?12, ?13,
-            ?14, ?15, ?16, ?17, ?18
-         )",
-        params![
-            doc.id,
-            doc.uri,
-            doc.domain,
-            doc.category,
-            doc.title,
-            doc.l0,
-            doc.l1,
-            doc.l2,
-            tags_json,
-            doc.tokens.uri as i64,
-            doc.tokens.l0 as i64,
-            doc.tokens.l1 as i64,
-            doc.tokens.l2 as i64,
-            doc.content_hash,
-            doc.embed_model,
-            emb_blob,
-            doc.created_at_ms,
-            doc.updated_at_ms,
-        ],
-    )
-    .map_err(|e| format!("failed to upsert doc {}: {e}", doc.id))?;
-
-    tx.execute("DELETE FROM docs_fts WHERE doc_id = ?1", params![doc.id])
-        .map_err(|e| format!("failed to delete old fts row for {}: {e}", doc.id))?;
-
-    let fts_title = prepare_fts_text(&doc.title);
-    let fts_l0 = prepare_fts_text(&doc.l0);
-    let fts_l1 = prepare_fts_text(&doc.l1);
-    let fts_l2 = prepare_fts_text(&doc.l2);
-    let fts_tags = prepare_fts_text(&doc.tags.join(" "));
-
-    tx.execute(
-        "INSERT INTO docs_fts (doc_id, domain, title, l0, l1, l2, tags)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
-            doc.id,
-            doc.domain,
-            fts_title,
-            fts_l0,
-            fts_l1,
-            fts_l2,
-            fts_tags
-        ],
-    )
-    .map_err(|e| format!("failed to insert fts row for {}: {e}", doc.id))?;
-
-    Ok(())
 }
 
 fn row_to_stored_doc(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredDoc> {

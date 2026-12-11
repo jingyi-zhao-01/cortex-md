@@ -38,8 +38,16 @@ impl EngineBackend {
         data_dir: impl AsRef<Path>,
         source: impl Into<String>,
     ) -> Result<Self, String> {
+        Self::open_with_options(data_dir, source, None)
+    }
+
+    pub fn open_with_options(
+        data_dir: impl AsRef<Path>,
+        source: impl Into<String>,
+        embed_provider: Option<&str>,
+    ) -> Result<Self, String> {
         let data_dir = data_dir.as_ref().to_path_buf();
-        let store = ContextStore::open(&data_dir)?;
+        let store = ContextStore::open_with_embed_override(&data_dir, embed_provider)?;
         let logger = LocalLogger::new(&data_dir);
         Ok(Self {
             data_dir,

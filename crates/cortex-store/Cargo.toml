@@ -1,6 +1,6 @@
 [package]
 name = "cortex-store"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Standalone pure-Rust Markdown + SQLite WAL/FTS5/Vector storage crate for cortex-md"
 

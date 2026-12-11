@@ -4,8 +4,10 @@ pub mod inbox;
 pub mod markdown;
 pub mod tokenizer;
 
-use crate::db::ContextDb;
-use crate::embeddings::{create_embedder_from_env, Embedder};
+use crate::db::{ContextDb, DB_UPSERT_CHUNK_SIZE};
+use crate::embeddings::{
+    create_embedder_for_dir, create_embedder_with_override, Embedder,
+};
 use crate::inbox::{
     atomic_write_file, list_inbox_notes, promote_inbox_note, write_direct_note, write_inbox_note,
     WriteReceipt,
@@ -18,7 +20,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub use crate::embeddings::{
-    cosine_similarity, decode_f32_le, encode_f32_le, LocalHashEmbedder, OpenAiCompatEmbedder,
+    cosine_similarity, create_embedder_from_env, decode_f32_le, encode_f32_le, l2_normalize,
+    load_store_config, EmbedConfig, LocalHashEmbedder, OpenAiCompatEmbedder, OpenAiCompatOptions,
+    StoreConfig,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,7 +148,18 @@ pub struct ContextStore {
 
 impl ContextStore {
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, String> {
-        Self::open_with_embedder(data_dir, create_embedder_from_env())
+        let data_dir = data_dir.as_ref();
+        let embedder = create_embedder_for_dir(data_dir);
+        Self::open_with_embedder(data_dir, embedder)
+    }
+
+    pub fn open_with_embed_override(
+        data_dir: impl AsRef<Path>,
+        provider_override: Option<&str>,
+    ) -> Result<Self, String> {
+        let data_dir = data_dir.as_ref();
+        let embedder = create_embedder_with_override(data_dir, provider_override);
+        Self::open_with_embedder(data_dir, embedder)
     }
 
     pub fn open_with_embedder(
@@ -170,6 +185,14 @@ impl ContextStore {
         &self.db_path
     }
 
+    pub fn embedder_name(&self) -> &str {
+        self.embedder.name()
+    }
+
+    pub fn embedder_dims(&self) -> usize {
+        self.embedder.dims()
+    }
+
     pub fn init(&self) -> Result<(), String> {
         for sub in ["global", "domains", "inbox", ".index"] {
             fs::create_dir_all(self.data_dir.join(sub))
@@ -185,11 +208,16 @@ impl ContextStore {
         collect_markdown_files(&self.data_dir, &self.data_dir.join("domains"), &mut discovered)?;
         discovered.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let existing_hashes = self.db.get_doc_hashes()?;
+        let existing_meta = self.db.get_doc_meta_for_sync()?;
         let embed_model_name = self.embedder.name().to_string();
+        let embed_batch_size = self.embedder.preferred_batch_size().clamp(1, 256);
 
         let mut valid_ids: HashSet<String> = HashSet::with_capacity(discovered.len());
-        let mut to_upsert: Vec<StoredDoc> = Vec::new();
+        let mut dirty_domains: HashSet<String> = HashSet::new();
+        let mut pending_embed_docs: Vec<StoredDoc> = Vec::with_capacity(embed_batch_size);
+        let mut pending_embed_texts: Vec<String> = Vec::with_capacity(embed_batch_size);
+        let mut pending_db_docs: Vec<StoredDoc> = Vec::with_capacity(DB_UPSERT_CHUNK_SIZE);
+
         let mut added = 0usize;
         let mut updated = 0usize;
         let mut unchanged = 0usize;
@@ -207,14 +235,16 @@ impl ContextStore {
             let mut doc = parse_memory_markdown(&raw, &rel_path, mtime_ms);
             valid_ids.insert(doc.id.clone());
 
-            match existing_hashes.get(&doc.id) {
-                Some((prev_hash, prev_model))
+            match existing_meta.get(&doc.id) {
+                Some((prev_hash, prev_model, _))
                     if prev_hash == &doc.content_hash && prev_model == &embed_model_name =>
                 {
                     unchanged += 1;
                 }
-                Some(_) => {
+                Some((_, _, prev_domain)) => {
                     updated += 1;
+                    dirty_domains.insert(prev_domain.clone());
+                    dirty_domains.insert(doc.domain.clone());
                     let embed_input = format!(
                         "{}\n{}\n{}\n{}",
                         doc.title,
@@ -222,12 +252,13 @@ impl ContextStore {
                         doc.l1,
                         doc.tags.join(" ")
                     );
-                    doc.embedding = Some(self.embedder.embed(&embed_input));
                     doc.embed_model = embed_model_name.clone();
-                    to_upsert.push(doc);
+                    pending_embed_docs.push(doc);
+                    pending_embed_texts.push(embed_input);
                 }
                 None => {
                     added += 1;
+                    dirty_domains.insert(doc.domain.clone());
                     let embed_input = format!(
                         "{}\n{}\n{}\n{}",
                         doc.title,
@@ -235,45 +266,79 @@ impl ContextStore {
                         doc.l1,
                         doc.tags.join(" ")
                     );
-                    doc.embedding = Some(self.embedder.embed(&embed_input));
                     doc.embed_model = embed_model_name.clone();
-                    to_upsert.push(doc);
+                    pending_embed_docs.push(doc);
+                    pending_embed_texts.push(embed_input);
+                }
+            }
+
+            if pending_embed_docs.len() >= embed_batch_size {
+                let vectors = self.embedder.embed_batch(&pending_embed_texts);
+                for (mut d, vec) in pending_embed_docs.drain(..).zip(vectors) {
+                    d.embedding = Some(vec);
+                    pending_db_docs.push(d);
+                }
+                pending_embed_texts.clear();
+
+                if pending_db_docs.len() >= DB_UPSERT_CHUNK_SIZE {
+                    self.db.upsert_docs_batch(&pending_db_docs)?;
+                    pending_db_docs.clear();
                 }
             }
         }
 
-        self.db.upsert_docs_batch(&to_upsert)?;
-        let deleted = self.db.delete_missing(&valid_ids)?;
-
-        // Regenerate domain INDEX.md files when anything changed or INDEX.md is missing.
-        let all_docs = self.db.get_all_docs(None)?;
-        let mut by_domain: HashMap<String, Vec<StoredDoc>> = HashMap::new();
-        for doc in all_docs {
-            by_domain.entry(doc.domain.clone()).or_default().push(doc);
+        if !pending_embed_docs.is_empty() {
+            let vectors = self.embedder.embed_batch(&pending_embed_texts);
+            for (mut d, vec) in pending_embed_docs.drain(..).zip(vectors) {
+                d.embedding = Some(vec);
+                pending_db_docs.push(d);
+            }
+            pending_embed_texts.clear();
         }
 
-        if self.data_dir.join("global").exists() {
-            by_domain.entry("global".to_string()).or_default();
+        if !pending_db_docs.is_empty() {
+            self.db.upsert_docs_batch(&pending_db_docs)?;
+            pending_db_docs.clear();
+        }
+
+        for (id, (_, _, domain)) in &existing_meta {
+            if !valid_ids.contains(id) {
+                dirty_domains.insert(domain.clone());
+            }
+        }
+
+        let deleted = self.db.delete_missing_batch(&valid_ids)?;
+
+        // Ensure INDEX.md exists for every present domain directory; only regenerate domains
+        // that actually had changes or are missing their INDEX.md.
+        if self.data_dir.join("global").exists()
+            && !self.data_dir.join("global").join("INDEX.md").is_file()
+        {
+            dirty_domains.insert("global".to_string());
         }
         if let Ok(entries) = fs::read_dir(self.data_dir.join("domains")) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_dir() {
                     if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                        if !name.starts_with('.') {
-                            by_domain.entry(name.to_string()).or_default();
+                        if !name.starts_with('.') && !path.join("INDEX.md").is_file() {
+                            dirty_domains.insert(name.to_string());
                         }
                     }
                 }
             }
         }
 
-        for (domain, docs) in by_domain {
+        for domain in dirty_domains {
             let dir = if domain == "global" {
                 self.data_dir.join("global")
             } else {
                 self.data_dir.join("domains").join(&domain)
             };
+            if !dir.exists() {
+                continue;
+            }
+            let docs = self.db.get_domain_index_docs(&domain)?;
             let index_path = dir.join("INDEX.md");
             let rendered = render_domain_index(&domain, &docs);
             let needs_write = match fs::read_to_string(&index_path) {
@@ -929,6 +994,136 @@ mod tests {
         println!(
             "[BENCHMARK 200 docs] sync_ms={:.3} bm25_ms={:.3} vector_ms={:.3}",
             sync_report.duration_ms, bm25_ms, vector_ms
+        );
+    }
+
+    #[test]
+    fn test_config_json_and_embed_model_reembed() {
+        let tmp = TempDirGuard::new("config-reembed");
+        fs::create_dir_all(tmp.path().join("global")).unwrap();
+        fs::write(
+            tmp.path().join("config.json"),
+            r#"{"embed":{"provider":"openrouter","model":"qwen/qwen3-embedding-8b","dimensions":512}}"#,
+        )
+        .unwrap();
+
+        let cfg = load_store_config(tmp.path());
+        let embed_cfg = cfg.embed.expect("embed config parsed");
+        assert_eq!(embed_cfg.provider.as_deref(), Some("openrouter"));
+        assert_eq!(embed_cfg.model.as_deref(), Some("qwen/qwen3-embedding-8b"));
+        assert_eq!(embed_cfg.dimensions, Some(512));
+
+        // Explicit local override forces LocalHashEmbedder even with openrouter config.json.
+        let store_local = ContextStore::open_with_embed_override(tmp.path(), Some("local"))
+            .expect("open local override");
+        assert_eq!(store_local.embedder_name(), "local-hash-256");
+
+        // OpenRouter preset builds model identifier with @dims suffix.
+        let store_or = ContextStore::open_with_embed_override(tmp.path(), Some("openrouter"))
+            .expect("open openrouter override");
+        assert_eq!(
+            store_or.embedder_name(),
+            "openrouter:qwen/qwen3-embedding-8b@512"
+        );
+        assert_eq!(store_or.embedder_dims(), 512);
+
+        // Changing embedder dimensions automatically triggers incremental re-embedding on sync.
+        let note_path = tmp.path().join("global").join("doc1.md");
+        fs::write(&note_path, "# Reembed Test\n\nInitial content for dimension check.\n").unwrap();
+
+        let mut s1 =
+            ContextStore::open_with_embedder(tmp.path(), Box::new(LocalHashEmbedder::new(128)))
+                .expect("open 128");
+        let r1 = s1.sync().expect("sync 128");
+        assert_eq!(r1.added, 1);
+        let d1 = s1.get_doc("global/doc1").unwrap().unwrap();
+        assert_eq!(d1.embed_model, "local-hash-128");
+        assert_eq!(d1.embedding.as_ref().unwrap().len(), 128);
+
+        let mut s2 =
+            ContextStore::open_with_embedder(tmp.path(), Box::new(LocalHashEmbedder::new(256)))
+                .expect("open 256");
+        let r2 = s2.sync().expect("sync 256");
+        assert_eq!(r2.updated, 1);
+        assert_eq!(r2.unchanged, 0);
+        let d2 = s2.get_doc("global/doc1").unwrap().unwrap();
+        assert_eq!(d2.embed_model, "local-hash-256");
+        assert_eq!(d2.embedding.as_ref().unwrap().len(), 256);
+    }
+
+    #[test]
+    fn test_benchmark_10k_docs_sync() {
+        let tmp = TempDirGuard::new("bench-10k");
+        let mut store = ContextStore::open_with_embedder(
+            tmp.path(),
+            Box::new(LocalHashEmbedder::new(256)),
+        )
+        .expect("open store");
+        store.init().expect("init");
+
+        let domains = ["global", "quant", "infra", "ml", "rust"];
+        for d in &domains[1..] {
+            fs::create_dir_all(tmp.path().join("domains").join(d)).unwrap();
+        }
+
+        let total_docs = 10_000usize;
+        for i in 0..total_docs {
+            let domain = domains[i % domains.len()];
+            let dir = if domain == "global" {
+                tmp.path().join("global")
+            } else {
+                tmp.path().join("domains").join(domain)
+            };
+            let content = format!(
+                "---\nid: doc-{i:05}\ndomain: {domain}\ncategory: note\ntitle: \"Bench Doc {i}\"\nl0: \"Summary for doc {i} covering SQLite WAL, FTS5, and rustMemoryPool_{i}.\"\ntags: [{domain}, bench]\n---\n\n# Bench Doc {i}\n\n## Overview\n\nOverview text for document {i} discussing batch SQLite transactions and vector search.\n\n## Details\n\nDetailed notes for doc {i}: handleBatchSync_{i} and memory_arena_alloc_{i}.\n"
+            );
+            fs::write(dir.join(format!("doc-{i:05}.md")), content).unwrap();
+        }
+
+        let sync_report = store.sync().expect("10k sync");
+        assert_eq!(sync_report.total, total_docs);
+        assert_eq!(sync_report.added, total_docs);
+        assert_eq!(sync_report.updated, 0);
+        assert_eq!(sync_report.deleted, 0);
+
+        let noop_report = store.sync().expect("10k noop sync");
+        assert_eq!(noop_report.total, total_docs);
+        assert_eq!(noop_report.added, 0);
+        assert_eq!(noop_report.updated, 0);
+        assert_eq!(noop_report.unchanged, total_docs);
+
+        #[cfg(target_os = "linux")]
+        let rss_info = fs::read_to_string("/proc/self/status")
+            .ok()
+            .map(|s| {
+                let mut rss = String::new();
+                let mut hwm = String::new();
+                for line in s.lines() {
+                    if line.starts_with("VmRSS:") {
+                        rss = line.trim().to_string();
+                    } else if line.starts_with("VmHWM:") {
+                        hwm = line.trim().to_string();
+                    }
+                }
+                format!("{rss} | {hwm}")
+            })
+            .unwrap_or_default();
+        #[cfg(not(target_os = "linux"))]
+        let rss_info = String::new();
+
+        println!(
+            "[BENCHMARK 10000 docs] sync_ms={:.1} ({:.3} ms/doc) noop_sync_ms={:.1} {}",
+            sync_report.duration_ms,
+            sync_report.duration_ms / total_docs as f64,
+            noop_report.duration_ms,
+            rss_info
+        );
+
+        #[cfg(not(debug_assertions))]
+        assert!(
+            sync_report.duration_ms < 5000.0,
+            "10k-doc release sync took {:.1}ms (expected < 5000ms)",
+            sync_report.duration_ms
         );
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "cortex-cli"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Ultra-lightweight Rust CLI, zero-tokio MCP server, and shared Unix socket daemon for cortex-md"
 license = "MIT"

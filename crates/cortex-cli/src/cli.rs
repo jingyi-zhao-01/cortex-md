@@ -12,6 +12,7 @@ pub enum Command {
     },
     Sync {
         dir: Option<PathBuf>,
+        embed: Option<String>,
     },
     Recall {
         query: String,
@@ -20,6 +21,7 @@ pub enum Command {
         max_tokens: usize,
         limit: usize,
         json: bool,
+        embed: Option<String>,
     },
     Read {
         id: String,
@@ -61,10 +63,12 @@ pub enum Command {
         dir: Option<PathBuf>,
         shared: bool,
         idle_secs: u64,
+        embed: Option<String>,
     },
     Daemon {
         dir: Option<PathBuf>,
         idle_secs: u64,
+        embed: Option<String>,
     },
     Help,
     Version,
@@ -77,8 +81,8 @@ USAGE:\n\
   cortex-md <COMMAND> [OPTIONS]\n\n\
 COMMANDS:\n\
   init      [--dir <path>]\n\
-  sync      [--dir <path>]\n\
-  recall    <query> [--dir <path>] [--domain <d>] [--max-tokens <n>] [--limit <n>] [--json]\n\
+  sync      [--dir <path>] [--embed <openrouter|local>]\n\
+  recall    <query> [--dir <path>] [--domain <d>] [--max-tokens <n>] [--limit <n>] [--embed <openrouter|local>] [--json]\n\
   read      <id> [--dir <path>] [--json]\n\
   index     [--dir <path>] [--domain <d>]\n\
   write     --title <t> --l0 <summary> [--dir <path>] [--domain <d>] [--category <c>]\n\
@@ -86,14 +90,18 @@ COMMANDS:\n\
   stats     [--dir <path>] [--json]\n\
   logs      [--dir <path>] [--tail <N>] [--event <kind>] [--json]\n\
   audit     [--dir <path>] [--since-hours <H>] [--json]\n\
-  mcp       [--dir <path>] [--shared] [--idle-secs <n>]\n\
-  daemon    [--dir <path>] [--idle-secs <n>]\n\n\
+  mcp       [--dir <path>] [--shared] [--idle-secs <n>] [--embed <openrouter|local>]\n\
+  daemon    [--dir <path>] [--idle-secs <n>] [--embed <openrouter|local>]\n\n\
 GLOBAL OPTIONS:\n\
   -h, --help       Show this help message\n\
   -V, --version    Show version information\n\n\
 ENVIRONMENT:\n\
-  CORTEX_MD_HOME       Default data directory (takes precedence over LOCAL_CONTEXT_HOME)\n\
-  LOCAL_CONTEXT_HOME   Fallback data directory (defaults to ~/.cortex-md)\n"
+  CORTEX_MD_HOME            Default data directory (takes precedence over LOCAL_CONTEXT_HOME)\n\
+  LOCAL_CONTEXT_HOME        Fallback data directory (defaults to ~/.cortex-md)\n\
+  CORTEX_MD_EMBED_PROVIDER  Embedding provider preset: openrouter | local\n\
+  CORTEX_MD_EMBED_MODEL     Embedding model (default: qwen/qwen3-embedding-8b on OpenRouter)\n\
+  CORTEX_MD_EMBED_DIMS      Matryoshka dimensions (default: 512 on OpenRouter; 0 for native)\n\
+  OPENROUTER_API_KEY        API key used when OpenRouter embeddings are enabled\n"
     )
 }
 
@@ -202,15 +210,17 @@ where
         }
         "sync" => {
             let mut dir = None;
+            let mut embed = None;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
                     "--dir" => dir = Some(PathBuf::from(next_value(rest, &mut i, "--dir")?)),
+                    "--embed" => embed = Some(next_value(rest, &mut i, "--embed")?),
                     other => return Err(format!("Unknown argument for sync: {other}")),
                 }
                 i += 1;
             }
-            Ok(Command::Sync { dir })
+            Ok(Command::Sync { dir, embed })
         }
         "recall" => {
             let mut query_parts: Vec<String> = Vec::new();
@@ -219,6 +229,7 @@ where
             let mut max_tokens = 2000usize;
             let mut limit = 8usize;
             let mut json = false;
+            let mut embed = None;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -232,6 +243,7 @@ where
                         let v = next_value(rest, &mut i, "--limit")?;
                         limit = parse_usize(&v, "--limit")?;
                     }
+                    "--embed" => embed = Some(next_value(rest, &mut i, "--embed")?),
                     "--json" => json = true,
                     other if other.starts_with("--") => {
                         return Err(format!("Unknown flag for recall: {other}"));
@@ -250,6 +262,7 @@ where
                 max_tokens,
                 limit,
                 json,
+                embed,
             })
         }
         "read" => {
@@ -410,6 +423,7 @@ where
             let mut dir = None;
             let mut shared = false;
             let mut idle_secs = DEFAULT_IDLE_SECS;
+            let mut embed = None;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -419,6 +433,7 @@ where
                         let v = next_value(rest, &mut i, "--idle-secs")?;
                         idle_secs = parse_u64(&v, "--idle-secs")?;
                     }
+                    "--embed" => embed = Some(next_value(rest, &mut i, "--embed")?),
                     other => return Err(format!("Unknown argument for mcp: {other}")),
                 }
                 i += 1;
@@ -427,11 +442,13 @@ where
                 dir,
                 shared,
                 idle_secs,
+                embed,
             })
         }
         "daemon" => {
             let mut dir = None;
             let mut idle_secs = DEFAULT_IDLE_SECS;
+            let mut embed = None;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -440,11 +457,16 @@ where
                         let v = next_value(rest, &mut i, "--idle-secs")?;
                         idle_secs = parse_u64(&v, "--idle-secs")?;
                     }
+                    "--embed" => embed = Some(next_value(rest, &mut i, "--embed")?),
                     other => return Err(format!("Unknown argument for daemon: {other}")),
                 }
                 i += 1;
             }
-            Ok(Command::Daemon { dir, idle_secs })
+            Ok(Command::Daemon {
+                dir,
+                idle_secs,
+                embed,
+            })
         }
         other => Err(format!(
             "Unknown command: '{other}'. Run 'cortex-md --help' for usage."
@@ -477,8 +499,11 @@ mod tests {
         );
 
         assert_eq!(
-            parse_args(["sync"]).unwrap(),
-            Command::Sync { dir: None }
+            parse_args(["sync", "--embed", "openrouter"]).unwrap(),
+            Command::Sync {
+                dir: None,
+                embed: Some("openrouter".into()),
+            }
         );
 
         assert_eq!(
@@ -494,6 +519,8 @@ mod tests {
                 "1200",
                 "--limit",
                 "5",
+                "--embed",
+                "local",
                 "--json"
             ])
             .unwrap(),
@@ -504,6 +531,7 @@ mod tests {
                 max_tokens: 1200,
                 limit: 5,
                 json: true,
+                embed: Some("local".into()),
             }
         );
 
@@ -572,6 +600,7 @@ mod tests {
                 dir: None,
                 shared: true,
                 idle_secs: 300,
+                embed: None,
             }
         );
 
@@ -580,6 +609,7 @@ mod tests {
             Command::Daemon {
                 dir: Some(PathBuf::from("/tmp/c")),
                 idle_secs: 60,
+                embed: None,
             }
         );
     }

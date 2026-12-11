@@ -4,18 +4,20 @@ An ultra-lightweight, single-binary Rust local context engine and MCP server for
 
 `cortex-md` stores human-readable Markdown memories organized by domain and progressive disclosure tier (`L0` / `L1` / `L2`), serves them over a **zero-tokio JSON-RPC 2.0 MCP server**, and lets 20+ concurrent agent sessions share **one ~7 MiB Unix socket daemon** with 0% idle CPU, automatic idle shutdown, and zero-bloat local JSONL observability.
 
-## Rust v0.2.0 vs Node.js v0.1.0 Benchmarks
+## Rust v0.2.1 Benchmarks
 
-Measured on Linux x86_64 (`cargo test --workspace --release -- --nocapture`) with a 200-document multi-domain corpus:
+Measured on Linux x86_64 (`cargo test --workspace --release -- --nocapture`):
 
-| Metric | Node.js v0.1.0 | Rust v0.2.0 (`--release`) | Improvement |
-| --- | --- | --- | --- |
-| Distribution | Node.js runtime + `node_modules` | Single native binary (**4.72 MiB**) | Zero runtime deps |
-| Cold Start (`--version`) | ~60 ms | **0.82 ms** | **~73x faster** |
-| Live Memory (RSS) | ~55 MiB per session | **7.32 MiB** shared daemon (3 clients) | **~7.5x–22x lower** |
-| 200-Doc `sync` (parse + FTS5 + embed) | 177.2 ms | **37.59 ms** | **4.7x faster** |
-| 200-Doc `recall` (full pipeline) | 3.01 ms | **1.63 ms** (`bm25` 0.32ms / `vec` 0.15ms / `algo` 0.20ms) | **1.85x faster** |
-| MCKP vs Sequential (300-tok budget) | — | **+27.5%** utility / **+44.8%** utility/token density | Optimal tier packing |
+| Metric | Node.js v0.1.0 | Rust v0.2.0 (`--release`) | Rust v0.2.1 (`--release`) | Improvement |
+| --- | --- | --- | --- | --- |
+| Distribution | Node.js runtime + `node_modules` | Single native binary (4.72 MiB) | Single native binary (**4.79 MiB**) | Zero runtime deps |
+| Cold Start (`--version`) | ~60 ms | 0.82 ms | **0.86 ms** | **~70x faster** |
+| Live Memory (RSS) | ~55 MiB per session | 7.32 MiB | **7.45 MiB** shared daemon (3 clients) | **~7.4x–22x lower** |
+| 200-Doc `sync` (parse + FTS5 + embed) | 177.2 ms | 37.59 ms | **14.41 ms** (store) / **20.84 ms** (E2E) | **~8.5x–12x faster** |
+| 10,000-Doc `sync` (cold) | — | ~111,000 ms (~11 ms/doc) | **527.9 ms** (**0.053 ms/doc**, 19.7 MiB VmHWM) | **~210x faster** |
+| 10,000-Doc `sync` (incremental no-op) | — | — | **127.1 ms** | Instant no-op |
+| 200-Doc `recall` (full pipeline) | 3.01 ms | 1.63 ms | **1.49 ms** (`bm25` 0.18ms / `vec` 0.15ms / `algo` 0.20ms) | **~2.0x faster** |
+| MCKP vs Sequential (300-tok budget) | — | +27.5% utility | **+27.5%** utility / **+44.8%** utility/token density | Optimal tier packing |
 
 ## Highlights
 
@@ -72,6 +74,48 @@ cortex-md logs --tail 30
 cortex-md logs --event recall --json
 cortex-md audit
 cortex-md audit --since-hours 24 --json
+```
+
+## Embeddings: Local Hash & OpenRouter (`qwen/qwen3-embedding-8b`)
+
+By default, `cortex-md` uses a deterministic, zero-network `LocalHashEmbedder` (256 dims) so offline usage and tests never make network calls.
+
+For high-accuracy cross-lingual (CJK + English + code) semantic recall, enable **OpenRouter `qwen/qwen3-embedding-8b`** with Matryoshka Representation Learning (MRL) `dimensions` (default `512`) and batched `/embeddings` requests:
+
+### Option 1: Persistent `<data_dir>/config.json` (Recommended)
+
+Create `~/.cortex-md/config.json` (never store API keys in `config.json`; keys are always read from the environment):
+
+```json
+{
+  "embed": {
+    "provider": "openrouter",
+    "model": "qwen/qwen3-embedding-8b",
+    "dimensions": 512,
+    "batch_size": 64
+  }
+}
+```
+
+Then export `OPENROUTER_API_KEY` in your shell or MCP client env. Changing `model` or `dimensions` automatically triggers incremental re-embedding on the next `cortex-md sync`.
+
+### Option 2: Environment Variables or CLI Flag
+
+```bash
+# One-off CLI override or env var
+export OPENROUTER_API_KEY="sk-or-..."
+cortex-md sync --embed openrouter
+cortex-md recall "内存泄漏排查" --embed openrouter
+
+# Or via environment variables (env vars override config.json)
+CORTEX_MD_EMBED_PROVIDER=openrouter \
+CORTEX_MD_EMBED_MODEL=qwen/qwen3-embedding-8b \
+CORTEX_MD_EMBED_DIMS=512 \
+CORTEX_MD_EMBED_BATCH_SIZE=64 \
+cortex-md sync
+
+# Force offline local hash embedder even when OPENROUTER_API_KEY is set
+cortex-md sync --embed local
 ```
 
 ## Local Observability & Audit

@@ -11,16 +11,23 @@ use cortex_cli::engine::EngineBackend;
 use cortex_cli::mcp::run_stdio_loop;
 use cortex_cli::observability::{format_audit_human, format_logs_human, read_logs};
 
-fn spawn_detached_daemon(data_dir: &Path, idle_secs: u64) -> Result<(), String> {
+fn spawn_detached_daemon(
+    data_dir: &Path,
+    idle_secs: u64,
+    embed: Option<&str>,
+) -> Result<(), String> {
     let exe = env::current_exe()
         .map_err(|e| format!("Failed to locate current cortex-md binary: {e}"))?;
-    ProcessCommand::new(exe)
-        .arg("daemon")
+    let mut cmd = ProcessCommand::new(exe);
+    cmd.arg("daemon")
         .arg("--dir")
         .arg(data_dir)
         .arg("--idle-secs")
-        .arg(idle_secs.to_string())
-        .stdin(Stdio::null())
+        .arg(idle_secs.to_string());
+    if let Some(provider) = embed {
+        cmd.arg("--embed").arg(provider);
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -50,9 +57,9 @@ fn run() -> Result<(), String> {
             );
             Ok(())
         }
-        Command::Sync { dir } => {
+        Command::Sync { dir, embed } => {
             let data_dir = resolve_data_dir(dir.as_deref());
-            let backend = EngineBackend::open_with_source(&data_dir, "cli")?;
+            let backend = EngineBackend::open_with_options(&data_dir, "cli", embed.as_deref())?;
             let res = backend.sync()?;
             println!(
                 "{}",
@@ -67,9 +74,10 @@ fn run() -> Result<(), String> {
             max_tokens,
             limit,
             json,
+            embed,
         } => {
             let data_dir = resolve_data_dir(dir.as_deref());
-            let backend = EngineBackend::open_with_source(&data_dir, "cli")?;
+            let backend = EngineBackend::open_with_options(&data_dir, "cli", embed.as_deref())?;
             let resp = backend.recall(RecallParams {
                 query,
                 domain,
@@ -196,25 +204,35 @@ fn run() -> Result<(), String> {
             dir,
             shared,
             idle_secs,
+            embed,
         } => {
             let data_dir = resolve_data_dir(dir.as_deref());
             if shared {
                 let socket_path = default_socket_path(&data_dir);
                 run_shared_mcp_proxy(&socket_path, || {
-                    spawn_detached_daemon(&data_dir, idle_secs)
+                    spawn_detached_daemon(&data_dir, idle_secs, embed.as_deref())
                 })
             } else {
-                let backend = EngineBackend::open_with_source(&data_dir, "mcp")?;
+                let backend =
+                    EngineBackend::open_with_options(&data_dir, "mcp", embed.as_deref())?;
                 let stdin = io::stdin();
                 let stdout = io::stdout();
                 run_stdio_loop(&backend, stdin.lock(), stdout.lock())
                     .map_err(|e| format!("MCP stdio loop error: {e}"))
             }
         }
-        Command::Daemon { dir, idle_secs } => {
+        Command::Daemon {
+            dir,
+            idle_secs,
+            embed,
+        } => {
             let data_dir = resolve_data_dir(dir.as_deref());
             let socket_path = default_socket_path(&data_dir);
-            let engine = Arc::new(EngineBackend::open_with_source(&data_dir, "daemon")?);
+            let engine = Arc::new(EngineBackend::open_with_options(
+                &data_dir,
+                "daemon",
+                embed.as_deref(),
+            )?);
             engine.logger().log_daemon("start");
             let backend: Arc<dyn ContextBackend> = engine.clone();
             let res = run_daemon(backend, &socket_path, idle_secs);
