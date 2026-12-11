@@ -5,9 +5,7 @@ pub mod markdown;
 pub mod tokenizer;
 
 use crate::db::{ContextDb, DB_UPSERT_CHUNK_SIZE};
-use crate::embeddings::{
-    create_embedder_for_dir, create_embedder_with_override, Embedder,
-};
+use crate::embeddings::{create_embedder_for_dir, create_embedder_with_override, Embedder};
 use crate::inbox::{
     atomic_write_file, list_inbox_notes, promote_inbox_note, write_direct_note, write_inbox_note,
     WriteReceipt,
@@ -111,7 +109,11 @@ fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn collect_markdown_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
+fn collect_markdown_files(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), String> {
     if !dir.exists() {
         return Ok(());
     }
@@ -204,8 +206,16 @@ impl ContextStore {
     pub fn sync(&mut self) -> Result<SyncReport, String> {
         let started = Instant::now();
         let mut discovered: Vec<(String, PathBuf)> = Vec::new();
-        collect_markdown_files(&self.data_dir, &self.data_dir.join("global"), &mut discovered)?;
-        collect_markdown_files(&self.data_dir, &self.data_dir.join("domains"), &mut discovered)?;
+        collect_markdown_files(
+            &self.data_dir,
+            &self.data_dir.join("global"),
+            &mut discovered,
+        )?;
+        collect_markdown_files(
+            &self.data_dir,
+            &self.data_dir.join("domains"),
+            &mut discovered,
+        )?;
         discovered.sort_by(|a, b| a.0.cmp(&b.0));
 
         let existing_meta = self.db.get_doc_meta_for_sync()?;
@@ -422,7 +432,8 @@ impl ContextStore {
     }
 
     pub fn record_exposure(&mut self, ids: &[String]) -> Result<(), String> {
-        self.db.record_access(ids, AccessKind::Expose, now_epoch_ms())
+        self.db
+            .record_access(ids, AccessKind::Expose, now_epoch_ms())
     }
 
     pub fn record_read(&mut self, id: &str) -> Result<(), String> {
@@ -487,9 +498,8 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
-            let path = std::env::temp_dir().join(format!(
-                "cortex-store-test-{label}-{pid}-{nanos}-{seq}"
-            ));
+            let path =
+                std::env::temp_dir().join(format!("cortex-store-test-{label}-{pid}-{nanos}-{seq}"));
             fs::create_dir_all(&path).expect("create temp test dir");
             Self { path }
         }
@@ -507,7 +517,8 @@ mod tests {
 
     #[test]
     fn test_tokenizer_cjk_and_code_identifiers() {
-        let fts = prepare_fts_text("量化算法与期权定价 camelCaseParser snake_case_token HTTPServer2");
+        let fts =
+            prepare_fts_text("量化算法与期权定价 camelCaseParser snake_case_token HTTPServer2");
         assert!(fts.contains("算法"), "expected CJK bigram 算法 in `{fts}`");
         assert!(fts.contains("期权"), "expected CJK bigram 期权 in `{fts}`");
         assert!(fts.contains("camelcaseparser"));
@@ -588,11 +599,9 @@ mod tests {
     #[test]
     fn test_incremental_sync_and_index_exclusion() {
         let tmp = TempDirGuard::new("inc-sync");
-        let mut store = ContextStore::open_with_embedder(
-            tmp.path(),
-            Box::new(LocalHashEmbedder::new(256)),
-        )
-        .expect("open store");
+        let mut store =
+            ContextStore::open_with_embedder(tmp.path(), Box::new(LocalHashEmbedder::new(256)))
+                .expect("open store");
         store.init().expect("init store");
 
         let g1 = tmp.path().join("global").join("alpha.md");
@@ -611,7 +620,12 @@ mod tests {
 
         // Verify INDEX.md files were generated and NOT indexed as docs.
         assert!(tmp.path().join("global").join("INDEX.md").is_file());
-        assert!(tmp.path().join("domains").join("algo").join("INDEX.md").is_file());
+        assert!(tmp
+            .path()
+            .join("domains")
+            .join("algo")
+            .join("INDEX.md")
+            .is_file());
         let g_idx = store.get_domain_index("global").expect("global index");
         assert!(g_idx.contains("Alpha"));
         let algo_idx = store.get_domain_index("algo").expect("algo index");
@@ -647,11 +661,9 @@ mod tests {
     #[test]
     fn test_bm25_cjk_code_and_vector_search() {
         let tmp = TempDirGuard::new("search");
-        let mut store = ContextStore::open_with_embedder(
-            tmp.path(),
-            Box::new(LocalHashEmbedder::new(256)),
-        )
-        .expect("open store");
+        let mut store =
+            ContextStore::open_with_embedder(tmp.path(), Box::new(LocalHashEmbedder::new(256)))
+                .expect("open store");
         store.init().expect("init");
 
         let notes = [
@@ -866,11 +878,9 @@ mod tests {
     #[test]
     fn test_access_logging_aliases_and_stats() {
         let tmp = TempDirGuard::new("stats-aliases");
-        let mut store = ContextStore::open_with_embedder(
-            tmp.path(),
-            Box::new(LocalHashEmbedder::new(256)),
-        )
-        .expect("open store");
+        let mut store =
+            ContextStore::open_with_embedder(tmp.path(), Box::new(LocalHashEmbedder::new(256)))
+                .expect("open store");
         store.init().expect("init");
 
         // Missing aliases.json returns {}.
@@ -938,11 +948,9 @@ mod tests {
     #[test]
     fn test_benchmark_200_docs() {
         let tmp = TempDirGuard::new("bench-200");
-        let mut store = ContextStore::open_with_embedder(
-            tmp.path(),
-            Box::new(LocalHashEmbedder::new(256)),
-        )
-        .expect("open store");
+        let mut store =
+            ContextStore::open_with_embedder(tmp.path(), Box::new(LocalHashEmbedder::new(256)))
+                .expect("open store");
         store.init().expect("init");
 
         let domains = ["global", "quant", "infra", "ml", "rust"];
@@ -1029,7 +1037,11 @@ mod tests {
 
         // Changing embedder dimensions automatically triggers incremental re-embedding on sync.
         let note_path = tmp.path().join("global").join("doc1.md");
-        fs::write(&note_path, "# Reembed Test\n\nInitial content for dimension check.\n").unwrap();
+        fs::write(
+            &note_path,
+            "# Reembed Test\n\nInitial content for dimension check.\n",
+        )
+        .unwrap();
 
         let mut s1 =
             ContextStore::open_with_embedder(tmp.path(), Box::new(LocalHashEmbedder::new(128)))
@@ -1054,11 +1066,9 @@ mod tests {
     #[test]
     fn test_benchmark_10k_docs_sync() {
         let tmp = TempDirGuard::new("bench-10k");
-        let mut store = ContextStore::open_with_embedder(
-            tmp.path(),
-            Box::new(LocalHashEmbedder::new(256)),
-        )
-        .expect("open store");
+        let mut store =
+            ContextStore::open_with_embedder(tmp.path(), Box::new(LocalHashEmbedder::new(256)))
+                .expect("open store");
         store.init().expect("init");
 
         let domains = ["global", "quant", "infra", "ml", "rust"];

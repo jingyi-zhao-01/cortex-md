@@ -517,10 +517,7 @@ mod tests {
         .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 6);
-        let names: Vec<&str> = tools
-            .iter()
-            .map(|t| t["name"].as_str().unwrap())
-            .collect();
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(
             names,
             vec![
@@ -718,7 +715,12 @@ mod tests {
         assert_eq!(resp["error"]["code"], -32601);
 
         let mut out = Vec::new();
-        run_stdio_loop(&backend, Cursor::new(b"{not valid json\n".as_slice()), &mut out).unwrap();
+        run_stdio_loop(
+            &backend,
+            Cursor::new(b"{not valid json\n".as_slice()),
+            &mut out,
+        )
+        .unwrap();
         let err_val: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(err_val["error"]["code"], -32700);
     }

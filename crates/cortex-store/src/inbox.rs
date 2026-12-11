@@ -1,6 +1,4 @@
-use crate::markdown::{
-    format_iso_utc, parse_memory_markdown, render_memory_markdown, NoteInput,
-};
+use crate::markdown::{format_iso_utc, parse_memory_markdown, render_memory_markdown, NoteInput};
 use crate::StoredDoc;
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
@@ -253,8 +251,12 @@ pub fn promote_inbox_note(
 
     let dest_dir = domain_dir(data_dir, dest_domain);
     let dest_path = atomic_write_file(&dest_dir, filename, &content_to_write)?;
-    fs::remove_file(&src_path)
-        .map_err(|e| format!("failed to remove promoted inbox note {}: {e}", src_path.display()))?;
+    fs::remove_file(&src_path).map_err(|e| {
+        format!(
+            "failed to remove promoted inbox note {}: {e}",
+            src_path.display()
+        )
+    })?;
 
     Ok(WriteReceipt {
         id: doc.id,

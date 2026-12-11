@@ -214,6 +214,33 @@ impl LocalLogger {
         }));
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn log_dream(
+        &self,
+        action: &str,
+        dry_run: bool,
+        inbox_scanned: usize,
+        promoted: usize,
+        merged: usize,
+        dropped: usize,
+        archived_noisy: usize,
+        duration_ms: f64,
+    ) {
+        self.write_event(&json!({
+            "ts_ms": now_epoch_ms(),
+            "event": "dream",
+            "action": action,
+            "dry_run": dry_run,
+            "inbox_scanned": inbox_scanned,
+            "promoted": promoted,
+            "merged": merged,
+            "dropped": dropped,
+            "archived_noisy": archived_noisy,
+            "duration_ms": round3(duration_ms),
+            "rss_kb": read_process_rss_kb(),
+        }));
+    }
+
     pub fn log_error(&self, op: &str, message: &str) {
         self.write_event(&json!({
             "ts_ms": now_epoch_ms(),
@@ -296,7 +323,10 @@ pub fn format_logs_human(events: &[Value]) -> String {
     let mut out = String::new();
     for ev in events {
         let ts = ev.get("ts_ms").and_then(|v| v.as_i64()).unwrap_or(0);
-        let kind = ev.get("event").and_then(|v| v.as_str()).unwrap_or("unknown");
+        let kind = ev
+            .get("event")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
         let summary = match kind {
             "recall" => {
                 let total = ev.get("total_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -333,6 +363,23 @@ pub fn format_logs_human(events: &[Value]) -> String {
             "daemon" => {
                 let action = ev.get("action").and_then(|v| v.as_str()).unwrap_or("");
                 format!("action={action}")
+            }
+            "dream" => {
+                let action = ev.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                let promoted = ev.get("promoted").and_then(|v| v.as_u64()).unwrap_or(0);
+                let merged = ev.get("merged").and_then(|v| v.as_u64()).unwrap_or(0);
+                let dropped = ev.get("dropped").and_then(|v| v.as_u64()).unwrap_or(0);
+                let archived = ev
+                    .get("archived_noisy")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let dur = ev
+                    .get("duration_ms")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                format!(
+                    "action={action} promoted={promoted} merged={merged} dropped={dropped} archived_noisy={archived} dur={dur:.1}ms"
+                )
             }
             "error" => {
                 let op = ev.get("op").and_then(|v| v.as_str()).unwrap_or("");
@@ -509,11 +556,8 @@ pub fn compute_audit(
         });
     }
 
-    let mut top_valuable: Vec<MemoryCtrItem> = items
-        .iter()
-        .filter(|i| i.reads > 0)
-        .cloned()
-        .collect();
+    let mut top_valuable: Vec<MemoryCtrItem> =
+        items.iter().filter(|i| i.reads > 0).cloned().collect();
     top_valuable.sort_by(|a, b| {
         b.ctr
             .partial_cmp(&a.ctr)
@@ -644,10 +688,16 @@ mod tests {
         }
 
         assert!(base.exists(), "active events.jsonl should exist");
-        assert!(rotated_path(&base, 1).exists(), "events.jsonl.1 should exist");
+        assert!(
+            rotated_path(&base, 1).exists(),
+            "events.jsonl.1 should exist"
+        );
 
         let events = read_all_events(&dir).expect("read all rotated + active events");
-        assert!(events.len() >= 4, "should read across rotated and active files");
+        assert!(
+            events.len() >= 4,
+            "should read across rotated and active files"
+        );
         // Verify chronological order (monotonically increasing doc ids in tail).
         let ids: Vec<&str> = events
             .iter()

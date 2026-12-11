@@ -1,9 +1,11 @@
 pub mod backend;
 pub mod cli;
 pub mod daemon;
+pub mod dream;
 pub mod engine;
 pub mod mcp;
 pub mod observability;
+pub mod service;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -45,7 +47,10 @@ mod tests {
         {
             let rss = read_process_rss_kb().expect("VmRSS should be readable on Linux");
             assert!(rss > 0, "VmRSS should be > 0 KiB, got {rss}");
-            println!("Measured process RSS: {rss} KiB ({:.2} MiB)", rss as f64 / 1024.0);
+            println!(
+                "Measured process RSS: {rss} KiB ({:.2} MiB)",
+                rss as f64 / 1024.0
+            );
         }
     }
 }

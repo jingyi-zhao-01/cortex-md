@@ -15,9 +15,7 @@ use crate::backend::{
     format_relevant_context, ContextBackend, ReadResponse, RecallItem, RecallParams,
     RecallResponse, WriteParams, WriteResponse,
 };
-use crate::observability::{
-    compute_audit, now_epoch_ms, AuditReport, LocalLogger, RecallLogEvent,
-};
+use crate::observability::{compute_audit, now_epoch_ms, AuditReport, LocalLogger, RecallLogEvent};
 use crate::{read_process_rss_kb, read_process_vm_hwm_kb};
 
 /// Production `ContextBackend` backed by `cortex-store` (SQLite FTS5 + vectors + Markdown)
@@ -239,8 +237,7 @@ impl ContextBackend for EngineBackend {
         };
 
         let t_algo = Instant::now();
-        let aliases_cfg: AliasesConfig =
-            serde_json::from_value(aliases_val).unwrap_or_default();
+        let aliases_cfg: AliasesConfig = serde_json::from_value(aliases_val).unwrap_or_default();
         let resolved = resolve_domain(
             &DomainContext {
                 domain: params.domain.clone(),

@@ -320,12 +320,25 @@ mod tests {
 
     use super::*;
 
-    fn build_synthetic_corpus(n: usize, now_ms: i64) -> (Vec<RankedHit>, Vec<RankedHit>, HashMap<String, CandidateDoc>) {
+    fn build_synthetic_corpus(
+        n: usize,
+        now_ms: i64,
+    ) -> (
+        Vec<RankedHit>,
+        Vec<RankedHit>,
+        HashMap<String, CandidateDoc>,
+    ) {
         let mut bm25 = Vec::with_capacity(n);
         let mut vector = Vec::with_capacity(n);
         let mut docs = HashMap::with_capacity(n);
 
-        let categories = ["architecture", "decision", "experience", "preference", "event"];
+        let categories = [
+            "architecture",
+            "decision",
+            "experience",
+            "preference",
+            "event",
+        ];
         let domains = ["cortex", "infra", "global", "other-app"];
 
         for i in 0..n {

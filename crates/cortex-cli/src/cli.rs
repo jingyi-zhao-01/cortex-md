@@ -1,9 +1,26 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
+use crate::dream::{DEFAULT_MAX_INBOX, DEFAULT_MIN_NOISE_EXPOSES};
+use crate::service::DEFAULT_DREAM_TIME;
 use crate::VERSION;
 
 pub const DEFAULT_IDLE_SECS: u64 = 1800;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ServiceAction {
+    Install {
+        dir: Option<PathBuf>,
+        bin: Option<PathBuf>,
+        dream_time: String,
+        no_enable: bool,
+    },
+    Status {
+        dir: Option<PathBuf>,
+        json: bool,
+    },
+    Uninstall,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
@@ -70,6 +87,15 @@ pub enum Command {
         idle_secs: u64,
         embed: Option<String>,
     },
+    Dream {
+        dir: Option<PathBuf>,
+        dry_run: bool,
+        model: Option<String>,
+        max_inbox: usize,
+        min_noise_exposes: usize,
+        json: bool,
+    },
+    Service(ServiceAction),
     Help,
     Version,
 }
@@ -91,7 +117,11 @@ COMMANDS:\n\
   logs      [--dir <path>] [--tail <N>] [--event <kind>] [--json]\n\
   audit     [--dir <path>] [--since-hours <H>] [--json]\n\
   mcp       [--dir <path>] [--shared] [--idle-secs <n>] [--embed <openrouter|local>]\n\
-  daemon    [--dir <path>] [--idle-secs <n>] [--embed <openrouter|local>]\n\n\
+  daemon    [--dir <path>] [--idle-secs <n>] [--embed <openrouter|local>]\n\
+  dream     [--dir <path>] [--dry-run] [--model <m>] [--max-inbox <n>] [--min-noise-exposes <n>] [--json]\n\
+  service   install [--dir <path>] [--bin <path>] [--dream-time <HH:MM>] [--no-enable]\n\
+            status [--dir <path>] [--json]\n\
+            uninstall\n\n\
 GLOBAL OPTIONS:\n\
   -h, --help       Show this help message\n\
   -V, --version    Show version information\n\n\
@@ -101,7 +131,10 @@ ENVIRONMENT:\n\
   CORTEX_MD_EMBED_PROVIDER  Embedding provider preset: openrouter | local\n\
   CORTEX_MD_EMBED_MODEL     Embedding model (default: qwen/qwen3-embedding-8b on OpenRouter)\n\
   CORTEX_MD_EMBED_DIMS      Matryoshka dimensions (default: 512 on OpenRouter; 0 for native)\n\
-  OPENROUTER_API_KEY        API key used when OpenRouter embeddings are enabled\n"
+  OPENROUTER_API_KEY        API key used when OpenRouter embeddings or dream LLM are enabled\n\
+  CORTEX_MD_LLM_URL         Override chat completions URL for `cortex-md dream`\n\
+  CORTEX_MD_LLM_MODEL       Override LLM model for `cortex-md dream` (default: deepseek/deepseek-v4-flash-latest)\n\
+  CORTEX_MD_LLM_KEY         Override API key for `cortex-md dream` (falls back to OPENROUTER_API_KEY)\n"
     )
 }
 
@@ -279,7 +312,9 @@ where
                     }
                     positional => {
                         if id.is_some() {
-                            return Err(format!("Unexpected extra argument for read: {positional}"));
+                            return Err(format!(
+                                "Unexpected extra argument for read: {positional}"
+                            ));
                         }
                         id = Some(positional.to_string());
                     }
@@ -468,6 +503,112 @@ where
                 embed,
             })
         }
+        "dream" => {
+            let mut dir = None;
+            let mut dry_run = false;
+            let mut model = None;
+            let mut max_inbox = DEFAULT_MAX_INBOX;
+            let mut min_noise_exposes = DEFAULT_MIN_NOISE_EXPOSES;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--dir" => dir = Some(PathBuf::from(next_value(rest, &mut i, "--dir")?)),
+                    "--dry-run" => dry_run = true,
+                    "--model" => model = Some(next_value(rest, &mut i, "--model")?),
+                    "--max-inbox" => {
+                        let v = next_value(rest, &mut i, "--max-inbox")?;
+                        max_inbox = parse_usize(&v, "--max-inbox")?;
+                    }
+                    "--min-noise-exposes" => {
+                        let v = next_value(rest, &mut i, "--min-noise-exposes")?;
+                        min_noise_exposes = parse_usize(&v, "--min-noise-exposes")?;
+                    }
+                    "--json" => json = true,
+                    other => return Err(format!("Unknown argument for dream: {other}")),
+                }
+                i += 1;
+            }
+            Ok(Command::Dream {
+                dir,
+                dry_run,
+                model,
+                max_inbox,
+                min_noise_exposes,
+                json,
+            })
+        }
+        "service" => {
+            let Some(action) = rest.first().map(String::as_str) else {
+                return Err(
+                    "Missing subcommand for service (expected: install | status | uninstall)"
+                        .to_string(),
+                );
+            };
+            let sub_rest = &rest[1..];
+            match action {
+                "install" => {
+                    let mut dir = None;
+                    let mut bin = None;
+                    let mut dream_time = DEFAULT_DREAM_TIME.to_string();
+                    let mut no_enable = false;
+                    let mut i = 0;
+                    while i < sub_rest.len() {
+                        match sub_rest[i].as_str() {
+                            "--dir" => {
+                                dir = Some(PathBuf::from(next_value(sub_rest, &mut i, "--dir")?))
+                            }
+                            "--bin" => {
+                                bin = Some(PathBuf::from(next_value(sub_rest, &mut i, "--bin")?))
+                            }
+                            "--dream-time" => {
+                                dream_time = next_value(sub_rest, &mut i, "--dream-time")?;
+                            }
+                            "--no-enable" => no_enable = true,
+                            other => {
+                                return Err(format!(
+                                    "Unknown argument for service install: {other}"
+                                ))
+                            }
+                        }
+                        i += 1;
+                    }
+                    Ok(Command::Service(ServiceAction::Install {
+                        dir,
+                        bin,
+                        dream_time,
+                        no_enable,
+                    }))
+                }
+                "status" => {
+                    let mut dir = None;
+                    let mut json = false;
+                    let mut i = 0;
+                    while i < sub_rest.len() {
+                        match sub_rest[i].as_str() {
+                            "--dir" => {
+                                dir = Some(PathBuf::from(next_value(sub_rest, &mut i, "--dir")?))
+                            }
+                            "--json" => json = true,
+                            other => {
+                                return Err(format!("Unknown argument for service status: {other}"))
+                            }
+                        }
+                        i += 1;
+                    }
+                    Ok(Command::Service(ServiceAction::Status { dir, json }))
+                }
+                "uninstall" => {
+                    if let Some(other) = sub_rest.first() {
+                        return Err(format!("Unknown argument for service uninstall: {other}"));
+                    }
+                    Ok(Command::Service(ServiceAction::Uninstall))
+                }
+                other => Err(format!(
+                    "Unknown service subcommand '{other}' (expected: install | status | uninstall)"
+                )),
+            }
+        }
         other => Err(format!(
             "Unknown command: '{other}'. Run 'cortex-md --help' for usage."
         )),
@@ -611,6 +752,65 @@ mod tests {
                 idle_secs: 60,
                 embed: None,
             }
+        );
+
+        assert_eq!(
+            parse_args([
+                "dream",
+                "--dir",
+                "/tmp/d",
+                "--dry-run",
+                "--model",
+                "deepseek/deepseek-v4-flash-latest",
+                "--max-inbox",
+                "25",
+                "--min-noise-exposes",
+                "7",
+                "--json"
+            ])
+            .unwrap(),
+            Command::Dream {
+                dir: Some(PathBuf::from("/tmp/d")),
+                dry_run: true,
+                model: Some("deepseek/deepseek-v4-flash-latest".into()),
+                max_inbox: 25,
+                min_noise_exposes: 7,
+                json: true,
+            }
+        );
+
+        assert_eq!(
+            parse_args([
+                "service",
+                "install",
+                "--dir",
+                "/tmp/s",
+                "--bin",
+                "/usr/local/bin/cortex-md",
+                "--dream-time",
+                "04:15",
+                "--no-enable"
+            ])
+            .unwrap(),
+            Command::Service(ServiceAction::Install {
+                dir: Some(PathBuf::from("/tmp/s")),
+                bin: Some(PathBuf::from("/usr/local/bin/cortex-md")),
+                dream_time: "04:15".into(),
+                no_enable: true,
+            })
+        );
+
+        assert_eq!(
+            parse_args(["service", "status", "--dir", "/tmp/s", "--json"]).unwrap(),
+            Command::Service(ServiceAction::Status {
+                dir: Some(PathBuf::from("/tmp/s")),
+                json: true,
+            })
+        );
+
+        assert_eq!(
+            parse_args(["service", "uninstall"]).unwrap(),
+            Command::Service(ServiceAction::Uninstall)
         );
     }
 

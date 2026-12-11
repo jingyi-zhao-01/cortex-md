@@ -35,7 +35,11 @@ pub fn parse_timestamp_ms(s: &str) -> Option<i64> {
     }
     if let Ok(n) = trimmed.parse::<i64>() {
         // Heuristic: < 10^11 is likely seconds, otherwise milliseconds.
-        return Some(if n.abs() < 100_000_000_000 { n * 1000 } else { n });
+        return Some(if n.abs() < 100_000_000_000 {
+            n * 1000
+        } else {
+            n
+        });
     }
 
     // Expect YYYY-MM-DD[T| ]HH:MM:SS[.fff][Z|±HH:MM]
@@ -376,10 +380,7 @@ fn first_sentence(text: &str, max_chars: usize) -> String {
         if t.is_empty() || t.starts_with('#') || t.starts_with("```") {
             continue;
         }
-        let cleaned = t
-            .trim_start_matches("- ")
-            .trim_start_matches("* ")
-            .trim();
+        let cleaned = t.trim_start_matches("- ").trim_start_matches("* ").trim();
         if !cleaned.is_empty() {
             candidate = cleaned.to_string();
             break;
@@ -394,8 +395,8 @@ fn first_sentence(text: &str, max_chars: usize) -> String {
     for i in 0..chars.len() {
         let c = chars[i];
         let is_cjk_end = matches!(c, '。' | '！' | '？');
-        let is_ascii_end = matches!(c, '.' | '!' | '?')
-            && (i + 1 == chars.len() || chars[i + 1].is_whitespace());
+        let is_ascii_end =
+            matches!(c, '.' | '!' | '?') && (i + 1 == chars.len() || chars[i + 1].is_whitespace());
         if is_cjk_end || is_ascii_end {
             let sent: String = chars[..=i].iter().collect();
             return truncate_chars(&sent, max_chars);
@@ -555,10 +556,7 @@ pub fn parse_memory_markdown(raw: &str, rel_path: &str, mtime_ms: i64) -> Stored
 
     let category = fm.category.unwrap_or_else(|| "note".to_string());
 
-    let title = fm
-        .title
-        .or(h1)
-        .unwrap_or_else(|| filename_stem(&norm_path));
+    let title = fm.title.or(h1).unwrap_or_else(|| filename_stem(&norm_path));
 
     let l1 = overview_sec
         .filter(|s| !s.is_empty())

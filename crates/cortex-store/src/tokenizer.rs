@@ -51,14 +51,20 @@ fn split_code_identifier(ident: &str, out: &mut Vec<String>) {
                 || (prev.is_ascii_digit() && curr.is_ascii_alphabetic());
 
             if boundary {
-                let part: String = chars[start..i].iter().collect::<String>().to_ascii_lowercase();
+                let part: String = chars[start..i]
+                    .iter()
+                    .collect::<String>()
+                    .to_ascii_lowercase();
                 if !part.is_empty() {
                     sub_parts.push(part);
                 }
                 start = i;
             }
         }
-        let tail: String = chars[start..].iter().collect::<String>().to_ascii_lowercase();
+        let tail: String = chars[start..]
+            .iter()
+            .collect::<String>()
+            .to_ascii_lowercase();
         if !tail.is_empty() {
             sub_parts.push(tail);
         }

@@ -80,6 +80,7 @@ dependencies = [
  "cortex-store",
  "serde",
  "serde_json",
+ "ureq",
 ]
 
 [[package]]

@@ -110,7 +110,10 @@ pub fn tokenize_for_similarity(text: &str) -> HashSet<String> {
                     && next.is_some_and(|n| n.is_lowercase()));
 
             if is_boundary {
-                let piece: String = run[start..i].iter().flat_map(|c| c.to_lowercase()).collect();
+                let piece: String = run[start..i]
+                    .iter()
+                    .flat_map(|c| c.to_lowercase())
+                    .collect();
                 if !piece.is_empty() {
                     out.insert(piece);
                 }
@@ -157,7 +160,7 @@ mod tests {
         assert_eq!(estimate_tokens(" "), 1);
         assert_eq!(estimate_tokens("hello world!"), 3); // 12 / 4 = 3
         assert_eq!(estimate_tokens("你好世界"), 3); // ceil(4 * 0.7) = 3
-        // Mixed English + CJK
+                                                    // Mixed English + CJK
         let mixed = estimate_tokens("Rust内存管理");
         assert_eq!(mixed, 1 + 3); // ceil(4/4) + ceil(4*0.7)
     }

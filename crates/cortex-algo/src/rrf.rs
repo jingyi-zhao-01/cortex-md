@@ -92,17 +92,35 @@ mod tests {
         lists.insert(
             "bm25".to_string(),
             vec![
-                RankedHit { id: "doc-a".into(), score: 12.0 },
-                RankedHit { id: "doc-b".into(), score: 10.0 },
-                RankedHit { id: "doc-c".into(), score: 8.0 },
+                RankedHit {
+                    id: "doc-a".into(),
+                    score: 12.0,
+                },
+                RankedHit {
+                    id: "doc-b".into(),
+                    score: 10.0,
+                },
+                RankedHit {
+                    id: "doc-c".into(),
+                    score: 8.0,
+                },
             ],
         );
         lists.insert(
             "vector".to_string(),
             vec![
-                RankedHit { id: "doc-b".into(), score: 0.92 },
-                RankedHit { id: "doc-a".into(), score: 0.85 },
-                RankedHit { id: "doc-d".into(), score: 0.80 },
+                RankedHit {
+                    id: "doc-b".into(),
+                    score: 0.92,
+                },
+                RankedHit {
+                    id: "doc-a".into(),
+                    score: 0.85,
+                },
+                RankedHit {
+                    id: "doc-d".into(),
+                    score: 0.80,
+                },
             ],
         );
 
@@ -130,14 +148,26 @@ mod tests {
         lists.insert(
             "bm25".to_string(),
             vec![
-                RankedHit { id: "doc-1".into(), score: 5.0 },
-                RankedHit { id: "doc-1".into(), score: 4.0 }, // duplicate ignored
-                RankedHit { id: "doc-2".into(), score: 3.0 },
+                RankedHit {
+                    id: "doc-1".into(),
+                    score: 5.0,
+                },
+                RankedHit {
+                    id: "doc-1".into(),
+                    score: 4.0,
+                }, // duplicate ignored
+                RankedHit {
+                    id: "doc-2".into(),
+                    score: 3.0,
+                },
             ],
         );
         lists.insert(
             "vector".to_string(),
-            vec![RankedHit { id: "doc-2".into(), score: 0.95 }],
+            vec![RankedHit {
+                id: "doc-2".into(),
+                score: 0.95,
+            }],
         );
 
         let mut weights = HashMap::new();

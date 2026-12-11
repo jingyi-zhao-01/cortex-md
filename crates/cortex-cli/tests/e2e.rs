@@ -26,10 +26,7 @@ struct TempDir {
 impl TempDir {
     fn new(label: &str) -> Self {
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "cm-{label}-{}-{seq}",
-            std::process::id()
-        ));
+        let path = std::env::temp_dir().join(format!("cm-{label}-{}-{seq}", std::process::id()));
         fs::create_dir_all(&path).expect("create temp e2e dir");
         Self { path }
     }
@@ -469,15 +466,11 @@ fn test_e2e_shared_unix_socket_daemon_concurrency_rss_and_idle_exit() {
     // Verify daemon lifecycle events were logged to events.jsonl
     let daemon_logs = read_logs(tmp.path(), 20, Some("daemon")).expect("daemon logs");
     assert!(
-        daemon_logs
-            .iter()
-            .any(|e| e["action"] == "start"),
+        daemon_logs.iter().any(|e| e["action"] == "start"),
         "expected daemon start event in events.jsonl"
     );
     assert!(
-        daemon_logs
-            .iter()
-            .any(|e| e["action"] == "idle_exit"),
+        daemon_logs.iter().any(|e| e["action"] == "idle_exit"),
         "expected daemon idle_exit event in events.jsonl"
     );
 }
@@ -491,14 +484,38 @@ fn test_e2e_benchmark_200_docs_release() {
     let domains = ["global", "backend", "frontend", "infra", "quant"];
     let categories = ["decision", "pattern", "memory", "preference", "event"];
     let topics = [
-        ("sqlite", "WAL mode FTS5 BM25 query optimization and connection pooling"),
-        ("rust", "zero-cost abstractions LTO strip binary size and RSS footprint"),
-        ("kubernetes", "pod autoscaling resource limits and graceful termination"),
-        ("react", "virtualized list rendering memoization and suspense boundaries"),
-        ("observability", "rotating JSONL audit logs latency percentiles and CTR"),
-        ("knapsack", "multiple-choice knapsack dynamic programming token budget"),
-        ("embeddings", "deterministic hash embeddings cosine similarity and RRF"),
-        ("ipc", "Unix domain socket daemon idle auto-exit and proxy streaming"),
+        (
+            "sqlite",
+            "WAL mode FTS5 BM25 query optimization and connection pooling",
+        ),
+        (
+            "rust",
+            "zero-cost abstractions LTO strip binary size and RSS footprint",
+        ),
+        (
+            "kubernetes",
+            "pod autoscaling resource limits and graceful termination",
+        ),
+        (
+            "react",
+            "virtualized list rendering memoization and suspense boundaries",
+        ),
+        (
+            "observability",
+            "rotating JSONL audit logs latency percentiles and CTR",
+        ),
+        (
+            "knapsack",
+            "multiple-choice knapsack dynamic programming token budget",
+        ),
+        (
+            "embeddings",
+            "deterministic hash embeddings cosine similarity and RRF",
+        ),
+        (
+            "ipc",
+            "Unix domain socket daemon idle auto-exit and proxy streaming",
+        ),
     ];
 
     for i in 0..200usize {
@@ -545,7 +562,10 @@ Full L2 implementation specification for note #{i:03} ({tag} / {domain}):\n\
     let recall_queries = [
         ("SQLite WAL FTS5 BM25 optimization", Some("backend")),
         ("Rust binary size RSS Unix socket daemon", Some("infra")),
-        ("multiple-choice knapsack token budget observability", Some("quant")),
+        (
+            "multiple-choice knapsack token budget observability",
+            Some("quant"),
+        ),
         ("React virtualized rendering performance", Some("frontend")),
     ];
     for (q, d) in &recall_queries[..2] {

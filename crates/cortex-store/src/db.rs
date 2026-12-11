@@ -1,6 +1,8 @@
 use crate::embeddings::{cosine_similarity, decode_f32_le, encode_f32_le};
 use crate::tokenizer::{prepare_fts_query, prepare_fts_text};
-use crate::{AccessKind, AccessRecord, DocAccessSummary, SearchHit, StoreStats, StoredDoc, StoredTierTokens};
+use crate::{
+    AccessKind, AccessRecord, DocAccessSummary, SearchHit, StoreStats, StoredDoc, StoredTierTokens,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -145,21 +147,25 @@ impl ContextDb {
                     let old_rowid: Option<i64> = select_rowid
                         .query_row(params![doc.id], |r| r.get(0))
                         .optional()
-                        .map_err(|e| format!("failed to query existing rowid for {}: {e}", doc.id))?;
+                        .map_err(|e| {
+                            format!("failed to query existing rowid for {}: {e}", doc.id)
+                        })?;
 
                     if let Some(rid) = old_rowid {
                         let matched: Option<i64> = check_fts_rowid
                             .query_row(params![rid, doc.id], |r| r.get(0))
                             .optional()
-                            .map_err(|e| format!("failed to check fts rowid for {}: {e}", doc.id))?;
+                            .map_err(|e| {
+                                format!("failed to check fts rowid for {}: {e}", doc.id)
+                            })?;
                         if matched.is_some() {
-                            del_fts_rowid
-                                .execute(params![rid])
-                                .map_err(|e| format!("failed to delete old fts rowid for {}: {e}", doc.id))?;
+                            del_fts_rowid.execute(params![rid]).map_err(|e| {
+                                format!("failed to delete old fts rowid for {}: {e}", doc.id)
+                            })?;
                         } else {
-                            del_fts_doc_id
-                                .execute(params![doc.id])
-                                .map_err(|e| format!("failed to delete old fts row for {}: {e}", doc.id))?;
+                            del_fts_doc_id.execute(params![doc.id]).map_err(|e| {
+                                format!("failed to delete old fts row for {}: {e}", doc.id)
+                            })?;
                         }
                     }
 
@@ -206,26 +212,14 @@ impl ContextDb {
                     if occupied.is_none() {
                         ins_fts_rowid
                             .execute(params![
-                                new_rowid,
-                                doc.id,
-                                doc.domain,
-                                fts_title,
-                                fts_l0,
-                                fts_l1,
-                                fts_l2,
+                                new_rowid, doc.id, doc.domain, fts_title, fts_l0, fts_l1, fts_l2,
                                 fts_tags
                             ])
                             .map_err(|e| format!("failed to insert fts row for {}: {e}", doc.id))?;
                     } else {
                         ins_fts_auto
                             .execute(params![
-                                doc.id,
-                                doc.domain,
-                                fts_title,
-                                fts_l0,
-                                fts_l1,
-                                fts_l2,
-                                fts_tags
+                                doc.id, doc.domain, fts_title, fts_l0, fts_l1, fts_l2, fts_tags
                             ])
                             .map_err(|e| format!("failed to insert fts row for {}: {e}", doc.id))?;
                     }
@@ -401,7 +395,9 @@ impl ContextDb {
     }
 
     /// Returns `id -> (content_hash, embed_model, domain)` for incremental sync.
-    pub fn get_doc_meta_for_sync(&self) -> Result<HashMap<String, (String, String, String)>, String> {
+    pub fn get_doc_meta_for_sync(
+        &self,
+    ) -> Result<HashMap<String, (String, String, String)>, String> {
         let mut stmt = self
             .conn
             .prepare("SELECT id, content_hash, embed_model, domain FROM docs")
@@ -561,7 +557,9 @@ impl ContextDb {
         if let Some(d) = domain {
             let mut stmt = self
                 .conn
-                .prepare("SELECT id, embedding FROM docs WHERE embedding IS NOT NULL AND domain = ?1")
+                .prepare(
+                    "SELECT id, embedding FROM docs WHERE embedding IS NOT NULL AND domain = ?1",
+                )
                 .map_err(|e| format!("failed to prepare search_vector(domain): {e}"))?;
             let mut rows = stmt
                 .query(params![d])

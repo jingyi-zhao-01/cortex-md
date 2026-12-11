@@ -164,7 +164,10 @@ fn collect_related(domain: &str, rule: &DomainAliasRule) -> Vec<String> {
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(domain) {
             continue;
         }
-        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(trimmed)) {
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
             out.push(trimmed.to_string());
         }
     }
@@ -225,11 +228,7 @@ pub fn resolve_domain(ctx: &DomainContext, aliases: &AliasesConfig) -> ResolvedD
     if let Some(bot) = clean_opt(ctx.bot.as_deref()) {
         for key in &sorted_keys {
             let rule = &aliases.aliases[*key];
-            if rule
-                .bots
-                .iter()
-                .any(|b| b.trim().eq_ignore_ascii_case(bot))
-            {
+            if rule.bots.iter().any(|b| b.trim().eq_ignore_ascii_case(bot)) {
                 return ResolvedDomain {
                     domain: Some((*key).clone()),
                     related_domains: collect_related(key, rule),

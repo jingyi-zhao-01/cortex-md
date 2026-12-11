@@ -5,11 +5,17 @@ use std::process::{self, Command as ProcessCommand, Stdio};
 use std::sync::Arc;
 
 use cortex_cli::backend::{ContextBackend, RecallParams, WriteParams};
-use cortex_cli::cli::{help_text, parse_args, resolve_data_dir, version_text, Command};
+use cortex_cli::cli::{
+    help_text, parse_args, resolve_data_dir, version_text, Command, ServiceAction,
+};
 use cortex_cli::daemon::{default_socket_path, run_daemon, run_shared_mcp_proxy};
+use cortex_cli::dream::{format_dream_human, run_dream, DreamOptions};
 use cortex_cli::engine::EngineBackend;
 use cortex_cli::mcp::run_stdio_loop;
 use cortex_cli::observability::{format_audit_human, format_logs_human, read_logs};
+use cortex_cli::service::{
+    format_service_status_human, install_service, service_status, uninstall_service,
+};
 
 fn spawn_detached_daemon(
     data_dir: &Path,
@@ -213,8 +219,7 @@ fn run() -> Result<(), String> {
                     spawn_detached_daemon(&data_dir, idle_secs, embed.as_deref())
                 })
             } else {
-                let backend =
-                    EngineBackend::open_with_options(&data_dir, "mcp", embed.as_deref())?;
+                let backend = EngineBackend::open_with_options(&data_dir, "mcp", embed.as_deref())?;
                 let stdin = io::stdin();
                 let stdout = io::stdout();
                 run_stdio_loop(&backend, stdin.lock(), stdout.lock())
@@ -245,6 +250,71 @@ fn run() -> Result<(), String> {
             }
             res
         }
+        Command::Dream {
+            dir,
+            dry_run,
+            model,
+            max_inbox,
+            min_noise_exposes,
+            json,
+        } => {
+            let data_dir = resolve_data_dir(dir.as_deref());
+            let report = run_dream(
+                &data_dir,
+                &DreamOptions {
+                    dry_run,
+                    model,
+                    max_inbox,
+                    min_noise_exposes,
+                },
+            )?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+            } else {
+                print!("{}", format_dream_human(&report));
+            }
+            Ok(())
+        }
+        Command::Service(action) => match action {
+            ServiceAction::Install {
+                dir,
+                bin,
+                dream_time,
+                no_enable,
+            } => {
+                let data_dir = resolve_data_dir(dir.as_deref());
+                let res = install_service(&data_dir, bin.as_deref(), &dream_time, !no_enable)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+                Ok(())
+            }
+            ServiceAction::Status { dir, json } => {
+                let data_dir = resolve_data_dir(dir.as_deref());
+                let status = service_status(&data_dir);
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    print!("{}", format_service_status_human(&status));
+                }
+                Ok(())
+            }
+            ServiceAction::Uninstall => {
+                let res = uninstall_service()?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+                Ok(())
+            }
+        },
     }
 }
 

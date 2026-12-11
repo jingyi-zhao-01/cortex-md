@@ -53,8 +53,12 @@ pub fn run_daemon_with_duration(
     idle_timeout: Option<Duration>,
 ) -> Result<(), String> {
     if let Some(parent) = socket_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create socket directory {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "Failed to create socket directory {}: {e}",
+                parent.display()
+            )
+        })?;
     }
 
     if socket_path.exists() {
@@ -371,7 +375,8 @@ mod tests {
         }
         let stream = stream.expect("daemon should replace stale socket and accept connections");
 
-        let input = io::Cursor::new(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n".to_vec());
+        let input =
+            io::Cursor::new(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n".to_vec());
         let shared_out = Arc::new(Mutex::new(Vec::<u8>::new()));
         struct SharedWriter(Arc<Mutex<Vec<u8>>>);
         impl Write for SharedWriter {

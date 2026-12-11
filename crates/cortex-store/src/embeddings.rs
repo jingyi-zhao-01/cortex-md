@@ -374,10 +374,9 @@ impl OpenAiCompatEmbedder {
         let body: serde_json::Value = resp
             .into_json()
             .map_err(|e| RemoteBatchError::Retryable(format!("invalid json response: {e}")))?;
-        let data = body
-            .get("data")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| RemoteBatchError::Fatal("missing 'data' array in response".to_string()))?;
+        let data = body.get("data").and_then(|v| v.as_array()).ok_or_else(|| {
+            RemoteBatchError::Fatal("missing 'data' array in response".to_string())
+        })?;
 
         if data.len() != inputs.len() {
             return Err(RemoteBatchError::Fatal(format!(
@@ -407,9 +406,9 @@ impl OpenAiCompatEmbedder {
             }
             let mut vec = Vec::with_capacity(arr.len());
             for v in arr {
-                let f = v
-                    .as_f64()
-                    .ok_or_else(|| RemoteBatchError::Fatal("non-numeric embedding value".to_string()))?;
+                let f = v.as_f64().ok_or_else(|| {
+                    RemoteBatchError::Fatal("non-numeric embedding value".to_string())
+                })?;
                 vec.push(f as f32);
             }
             if let Some(target_dims) = self.requested_dims {

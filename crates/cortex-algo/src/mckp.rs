@@ -167,7 +167,9 @@ fn finalize_result(
         }
         used_tokens += opt.cost;
         total_utility += opt.utility;
-        *tier_counts.entry(opt.tier.as_str().to_string()).or_insert(0) += 1;
+        *tier_counts
+            .entry(opt.tier.as_str().to_string())
+            .or_insert(0) += 1;
         selected.push(MckpSelected {
             id: candidates[i].id.clone(),
             tier: opt.tier,
@@ -414,12 +416,7 @@ pub fn sequential_baseline_budget(
 
     // Pass 1: Floor — give each candidate its cheapest non-skip tier if it fits.
     for (i, opts) in all_options.iter().enumerate() {
-        if let Some((idx, opt)) = opts
-            .iter()
-            .enumerate()
-            .skip(1)
-            .min_by_key(|(_, o)| o.cost)
-        {
+        if let Some((idx, opt)) = opts.iter().enumerate().skip(1).min_by_key(|(_, o)| o.cost) {
             if used_tokens + opt.cost <= max_tokens {
                 chosen[i] = idx;
                 used_tokens += opt.cost;

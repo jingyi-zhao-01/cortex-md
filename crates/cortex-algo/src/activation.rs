@@ -171,9 +171,18 @@ mod tests {
         assert!((base.multiplier - 1.0).abs() < 1e-12);
 
         let read_events = vec![
-            AccessEvent { event_type: AccessEventType::Read, ts_ms: now - 3_600_000 },
-            AccessEvent { event_type: AccessEventType::Read, ts_ms: now - 7_200_000 },
-            AccessEvent { event_type: AccessEventType::Read, ts_ms: now - 86_400_000 },
+            AccessEvent {
+                event_type: AccessEventType::Read,
+                ts_ms: now - 3_600_000,
+            },
+            AccessEvent {
+                event_type: AccessEventType::Read,
+                ts_ms: now - 7_200_000,
+            },
+            AccessEvent {
+                event_type: AccessEventType::Read,
+                ts_ms: now - 86_400_000,
+            },
         ];
         let boosted = compute_activation(&sample_doc("decision", now, read_events), &opts);
         assert_eq!(boosted.read_count, 3);
