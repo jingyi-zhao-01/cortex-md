@@ -291,6 +291,8 @@ fn run() -> Result<(), String> {
             max_inbox,
             min_noise_exposes,
             unused_experience_days,
+            skip_transcripts,
+            init_cursors,
             json,
         } => {
             let data_dir = resolve_data_dir(dir.as_deref());
@@ -302,6 +304,8 @@ fn run() -> Result<(), String> {
                     max_inbox,
                     min_noise_exposes,
                     unused_experience_days,
+                    skip_transcripts,
+                    init_cursors,
                 },
             )?;
             if json {

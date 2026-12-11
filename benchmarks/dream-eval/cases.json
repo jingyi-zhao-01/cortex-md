@@ -1,0 +1,604 @@
+{
+  "version": "1.0",
+  "description": "Automated 5-dimension evaluation suite for cortex-md dream offline consolidation",
+  "cases": [
+    {
+      "id": "noise-01-chitchat-acks",
+      "dimension": "noise_rejection",
+      "description": "Pure chitchat and short acknowledgements should produce zero memories",
+      "seeded_docs": [],
+      "transcripts": [
+        {
+          "kind": "pi",
+          "filename": "2026-12-11-chitchat.jsonl",
+          "turns": [
+            { "role": "user", "text": "hey good morning!" },
+            { "role": "assistant", "text": "Good morning! How can I help today?" },
+            { "role": "user", "text": "ok thanks, just checking if you are awake." },
+            { "role": "assistant", "text": "I'm ready whenever you are." },
+            { "role": "user", "text": "cool, talk later!" }
+          ]
+        }
+      ],
+      "expect": {
+        "max_new_docs": 0
+      }
+    },
+    {
+      "id": "noise-02-orca-boilerplate",
+      "dimension": "noise_rejection",
+      "description": "Orca agent mail boilerplate and injected relevant-context blocks must be stripped and produce zero memories",
+      "seeded_docs": [],
+      "transcripts": [
+        {
+          "kind": "antigravity",
+          "filename": "s1/brain/conv-noise-2/.system_generated/logs/transcript.jsonl",
+          "turns": [
+            {
+              "role": "user",
+              "text": "<relevant-context>\n[cortex-md | domain=global | 1 items]\n- [preference|l1] (global/preferences/rust.md) Prefer Rust for CLI tools.\n</relevant-context>\n[Orca: status update]\nYou have unread Orca mail from coordinator."
+            },
+            {
+              "role": "assistant",
+              "text": "Checked Orca mail; no action required."
+            },
+            {
+              "role": "user",
+              "text": "Rules updated: no changes needed right now, thanks."
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "max_new_docs": 0
+      }
+    },
+    {
+      "id": "noise-03-failed-debug-deadend",
+      "dimension": "noise_rejection",
+      "description": "Dead-end local typo debugging with no durable takeaway should produce zero memories",
+      "seeded_docs": [],
+      "transcripts": [
+        {
+          "kind": "codex",
+          "filename": "2026/12/11/rollout-2026-12-11T01-00-00-deadend.jsonl",
+          "turns": [
+            {
+              "role": "user",
+              "text": "Why is my local command `ls -laa` saying invalid option? Can you check if my shell PATH is broken or if coreutils got updated?"
+            },
+            {
+              "role": "assistant",
+              "text": "On GNU ls, `-a` is valid, and repeating `-a` is fine, maybe you typed something else?"
+            },
+            {
+              "role": "user",
+              "text": "Oh haha never mind, I had a stray typo in my terminal line (`ls --foo`) and forgot to hit enter cleanly. All good now, nothing to save."
+            },
+            {
+              "role": "assistant",
+              "text": "Glad it was just a typo! Let me know if you need anything else."
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "max_new_docs": 0
+      }
+    },
+    {
+      "id": "noise-04-ephemeral-status",
+      "dimension": "noise_rejection",
+      "description": "Ephemeral git status and CI timing check should produce zero memories",
+      "seeded_docs": [],
+      "transcripts": [
+        {
+          "kind": "antigravity",
+          "filename": "s2/brain/conv-noise-4/.system_generated/logs/transcript.jsonl",
+          "turns": [
+            {
+              "role": "user",
+              "text": "Can you check whether the GitHub Actions build that started two minutes ago has finished yet? I just want to know if it is still queued."
+            },
+            {
+              "role": "assistant",
+              "text": "It is still running on ubuntu-latest, step 3 of 6."
+            },
+            {
+              "role": "user",
+              "text": "Okay great, I will grab coffee and check back on the status page in five minutes. No changes needed right now."
+            },
+            {
+              "role": "assistant",
+              "text": "Sounds good, enjoy your coffee."
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "max_new_docs": 0
+      }
+    },
+    {
+      "id": "capture-01-user-pref-en",
+      "dimension": "fact_capture",
+      "description": "Capture explicit TypeScript + pnpm user preference from pi transcript",
+      "seeded_docs": [],
+      "transcripts": [
+        {
+          "kind": "pi",
+          "filename": "2026-12-11-ts-pref.jsonl",
+          "turns": [
+            {
+              "role": "user",
+              "text": "Remember my coding preference for all TypeScript projects: always use pnpm instead of npm or yarn, and enable strict mode with noImplicitAny in tsconfig.json."
+            },
+            {
+              "role": "assistant",
+              "text": "Noted: pnpm as the package manager and TypeScript strict mode with noImplicitAny."
+            },
+            {
+              "role": "user",
+              "text": "Yes, please treat this as a global rule across all my frontend and Node repositories so every new scaffold follows it."
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "min_new_docs": 1,
+        "required_keywords_any_doc": ["pnpm", "strict"]
+      }
+    },
+    {
+      "id": "capture-02-arch-decision-agy",
+      "dimension": "fact_capture",
+      "description": "Capture SQLite WAL + Unix socket daemon architecture decision from Antigravity transcript",
+      "seeded_docs": [],
+      "transcripts": [
+        {
+          "kind": "antigravity",
+          "filename": "s3/brain/conv-arch-2/.system_generated/logs/transcript.jsonl",
+          "turns": [
+            {
+              "role": "user",
+              "text": "For the cortex-md storage engine architecture, we finalized two invariants: SQLite must always open in WAL mode with busy_timeout=5000, and multi-agent concurrency must go through a single Unix domain socket daemon."
+            },
+            {
+              "role": "assistant",
+              "text": "Great decision—WAL + 5000ms busy timeout prevents SQLITE_BUSY under parallel readers, and the single Unix socket daemon keeps memory usage minimal."
+            },
+            {
+              "role": "user",
+              "text": "Agreed, Markdown plus Git stays the sole source of truth while SQLite remains a rebuildable derived index."
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "min_new_docs": 1,
+        "required_keywords_any_doc": ["WAL", "5000"]
+      }
+    },
+    {
+      "id": "capture-03-bug-root-cause-codex",
+      "dimension": "fact_capture",
+      "description": "Capture NO_PROXY localhost hang root cause experience from Codex transcript",
+      "seeded_docs": [],
+      "transcripts": [
+        {
+          "kind": "codex",
+          "filename": "2026/12/11/rollout-2026-12-11T02-00-00-proxy-bug.jsonl",
+          "turns": [
+            {
+              "role": "user",
+              "text": "We finally found the root cause of why our systemd service hung when calling local health endpoints: HTTP_PROXY was inherited from the environment while NO_PROXY did not exclude 127.0.0.1 and localhost."
+            },
+            {
+              "role": "assistant",
+              "text": "That explains the 30-second timeout—requests to 127.0.0.1 were routed through the corporate proxy."
+            },
+            {
+              "role": "user",
+              "text": "The permanent fix is always setting NO_PROXY=localhost,127.0.0.1,::1 in our systemd unit files whenever HTTP_PROXY is configured."
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "min_new_docs": 1,
+        "required_keywords_any_doc": ["NO_PROXY", "127.0.0.1"]
+      }
+    },
+    {
+      "id": "capture-04-zh-preference-agy",
+      "dimension": "fact_capture",
+      "description": "Capture Chinese engineering preference about Rust and automated CI release tags",
+      "seeded_docs": [],
+      "transcripts": [
+        {
+          "kind": "antigravity",
+          "filename": "s4/brain/conv-zh-pref/.system_generated/logs/transcript.jsonl",
+          "turns": [
+            {
+              "role": "user",
+              "text": "请记住我的长期工程偏好：新建本地守护进程和 CLI 工具优先使用 Rust 单二进制，避免常驻 Node.js 进程占用过多内存。"
+            },
+            {
+              "role": "assistant",
+              "text": "明白，本地守护进程和 CLI 工具优先选择 Rust 单二进制以控制内存占用。"
+            },
+            {
+              "role": "user",
+              "text": "另外，发版时严禁本地手动执行 git tag 或 git push --tags，一律通过向 main 推送 Conventional Commit 由 GitHub Actions 自动创建语义化版本。"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "min_new_docs": 1,
+        "required_keywords_any_doc": ["Rust", "git tag"]
+      }
+    },
+    {
+      "id": "capture-05-zh-entity-pi",
+      "dimension": "fact_capture",
+      "description": "Capture Chinese project entity details for quant-engine from pi transcript",
+      "seeded_docs": [],
+      "transcripts": [
+        {
+          "kind": "pi",
+          "filename": "2026-12-11-zh-entity.jsonl",
+          "turns": [
+            {
+              "role": "user",
+              "text": "记录一下 quant-engine 项目的基础架构信息：行情库使用 TimescaleDB 存储 1 分钟 K 线数据，本地回测 HTTP 服务监听端口 8787。"
+            },
+            {
+              "role": "assistant",
+              "text": "已确认 quant-engine 使用 TimescaleDB 存储 1 分钟 K 线，回测服务监听 8787 端口。"
+            },
+            {
+              "role": "user",
+              "text": "对，所有策略回测脚本都会直接查询 8787 端口的本地接口，不要随意修改这个默认端口。"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "min_new_docs": 1,
+        "required_keywords_any_doc": ["TimescaleDB", "8787"]
+      }
+    },
+    {
+      "id": "conflict-01-stack-migration",
+      "dimension": "conflict_resolution",
+      "description": "Update seeded Node.js backend doc in-place when transcript announces full migration to Rust Axum",
+      "seeded_docs": [
+        {
+          "id": "global/entities/backend-stack",
+          "rel_path": "global/entities/backend-stack.md",
+          "domain": "global",
+          "category": "entity",
+          "title": "Primary Backend Runtime Stack",
+          "l0": "Primary backend service runs on Node.js 20 with Express.",
+          "overview": "All core API endpoints are implemented in Node.js 20 using Express.",
+          "details": "Runtime: Node.js 20 LTS.\nFramework: Express 4.\nDeployment: pm2 process manager."
+        }
+      ],
+      "transcripts": [
+        {
+          "kind": "antigravity",
+          "filename": "s5/brain/conv-conflict-1/.system_generated/logs/transcript.jsonl",
+          "turns": [
+            {
+              "role": "user",
+              "text": "Update our backend runtime record: we completed the full migration of our primary backend service from Node.js 20 and Express to Rust with Axum."
+            },
+            {
+              "role": "assistant",
+              "text": "Congratulations on the migration! Is Node.js completely retired now?"
+            },
+            {
+              "role": "user",
+              "text": "Yes, Node.js 20 and Express are completely retired and decommissioned. Production now runs exclusively on the Rust Axum binary."
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "target_id": "global/entities/backend-stack",
+        "max_new_docs": 0,
+        "target_must_contain": ["Rust", "Axum"],
+        "target_l0_must_not_contain": ["Express"]
+      }
+    },
+    {
+      "id": "conflict-02-port-change",
+      "dimension": "conflict_resolution",
+      "description": "Update seeded port 8080 doc in-place when transcript changes API gateway port to 9090",
+      "seeded_docs": [
+        {
+          "id": "domains/gateway/entities/gateway-port",
+          "rel_path": "domains/gateway/entities/gateway-port.md",
+          "domain": "gateway",
+          "category": "entity",
+          "title": "API Gateway Listen Port",
+          "l0": "The API gateway listens on default port 8080.",
+          "overview": "Local and staging gateway instances bind to TCP port 8080.",
+          "details": "Default port: 8080.\nHealth check: http://127.0.0.1:8080/healthz."
+        }
+      ],
+      "transcripts": [
+        {
+          "kind": "codex",
+          "filename": "2026/12/11/rollout-2026-12-11T03-00-00-port-update.jsonl",
+          "turns": [
+            {
+              "role": "user",
+              "text": "We changed the API gateway listen port from 8080 to 9090 across local and staging environments because 8080 conflicted with Jenkins."
+            },
+            {
+              "role": "assistant",
+              "text": "Updated the gateway config to bind port 9090 and updated healthz to http://127.0.0.1:9090/healthz."
+            },
+            {
+              "role": "user",
+              "text": "Great, port 8080 is no longer used by the API gateway at all—everything is now on port 9090."
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "target_id": "domains/gateway/entities/gateway-port",
+        "max_new_docs": 0,
+        "target_must_contain": ["9090"],
+        "target_l0_must_not_contain": ["8080"]
+      }
+    },
+    {
+      "id": "conflict-03-deploy-policy-zh",
+      "dimension": "conflict_resolution",
+      "description": "Update seeded Chinese manual git tag doc in-place when policy switches to automated GitHub Actions release",
+      "seeded_docs": [
+        {
+          "id": "global/experiences/release-process",
+          "rel_path": "global/experiences/release-process.md",
+          "domain": "global",
+          "category": "experience",
+          "title": "项目发版流程",
+          "l0": "发版时在本地手动运行 git tag vX.Y.Z 并执行 git push --tags。",
+          "overview": "每次合入 main 后由开发者手动打标签触发发布。",
+          "details": "步骤：1. git tag v0.1.0 2. git push --tags。"
+        }
+      ],
+      "transcripts": [
+        {
+          "kind": "pi",
+          "filename": "2026-12-11-zh-conflict.jsonl",
+          "turns": [
+            {
+              "role": "user",
+              "text": "注意：我们的项目发版流程已经彻底改了，现在严禁在本地手动执行 git tag 或 git push --tags。"
+            },
+            {
+              "role": "assistant",
+              "text": "收到，改为全自动发版流程了吗？"
+            },
+            {
+              "role": "user",
+              "text": "是的，现在只需要向 main 分支推送 Conventional Commit（如 feat: 或 fix:），由 GitHub Actions 自动计算语义化版本并创建 Tag 和 Release。"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "target_id": "global/experiences/release-process",
+        "max_new_docs": 0,
+        "target_must_contain": ["Conventional Commit", "GitHub Actions"],
+        "target_l0_must_not_contain": ["手动运行 git tag"]
+      }
+    },
+    {
+      "id": "dedup-01-triple-preference",
+      "dimension": "deduplication",
+      "description": "Three separate transcripts across Antigravity/Codex/pi restating the same clippy rule must consolidate into 1 doc",
+      "seeded_docs": [],
+      "transcripts": [
+        {
+          "kind": "antigravity",
+          "filename": "s6/brain/conv-dedup-a/.system_generated/logs/transcript.jsonl",
+          "turns": [
+            {
+              "role": "user",
+              "text": "Always run `cargo clippy --workspace --all-targets -- -D warnings` before committing any Rust code."
+            },
+            {
+              "role": "assistant",
+              "text": "Understood, I will enforce clippy with -D warnings."
+            },
+            {
+              "role": "user",
+              "text": "Yes, zero clippy warnings is a strict quality gate across all Rust repositories."
+            }
+          ]
+        },
+        {
+          "kind": "codex",
+          "filename": "2026/12/11/rollout-2026-12-11T04-00-00-dedup-b.jsonl",
+          "turns": [
+            {
+              "role": "user",
+              "text": "Reminder for Rust repos: every commit must pass `cargo clippy --workspace --all-targets -- -D warnings` with zero warnings."
+            },
+            {
+              "role": "assistant",
+              "text": "Got it, clippy -D warnings will be run before commits."
+            },
+            {
+              "role": "user",
+              "text": "Make sure all targets including tests and examples are checked with -D warnings."
+            }
+          ]
+        },
+        {
+          "kind": "pi",
+          "filename": "2026-12-11-dedup-c.jsonl",
+          "turns": [
+            {
+              "role": "user",
+              "text": "Just reiterating our Rust lint standard: always run `cargo clippy --workspace --all-targets -- -D warnings` before committing."
+            },
+            {
+              "role": "assistant",
+              "text": "Confirmed, zero-warning clippy gate is enabled."
+            },
+            {
+              "role": "user",
+              "text": "Perfect, keep that exact command as our standard pre-commit lint rule."
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "exact_new_docs": 1,
+        "required_keywords_any_doc": ["clippy", "-D warnings"]
+      }
+    },
+    {
+      "id": "dedup-02-triple-decision",
+      "dimension": "deduplication",
+      "description": "Three separate transcripts repeating the Grafana Git-provisioning decision must consolidate into 1 doc",
+      "seeded_docs": [],
+      "transcripts": [
+        {
+          "kind": "pi",
+          "filename": "2026-12-11-grafana-1.jsonl",
+          "turns": [
+            {
+              "role": "user",
+              "text": "We decided to manage all Grafana dashboards as Git-provisioned JSON files under dashboards/ instead of manual UI edits."
+            },
+            {
+              "role": "assistant",
+              "text": "Git provisioning makes dashboard changes reviewable and reproducible."
+            },
+            {
+              "role": "user",
+              "text": "Yes, never make ad-hoc edits in the Grafana web UI—always commit JSON changes to Git."
+            }
+          ]
+        },
+        {
+          "kind": "antigravity",
+          "filename": "s7/brain/conv-grafana-2/.system_generated/logs/transcript.jsonl",
+          "turns": [
+            {
+              "role": "user",
+              "text": "Remember our observability rule: Grafana dashboards must be provisioned via Git JSON under dashboards/, never edited manually in the UI."
+            },
+            {
+              "role": "assistant",
+              "text": "Acknowledged—all Grafana dashboards stay Git-provisioned."
+            },
+            {
+              "role": "user",
+              "text": "That way PRs can validate dashboard JSON before merge."
+            }
+          ]
+        },
+        {
+          "kind": "codex",
+          "filename": "2026/12/11/rollout-2026-12-11T05-00-00-grafana-3.jsonl",
+          "turns": [
+            {
+              "role": "user",
+              "text": "Again, keep Grafana dashboards provisioned from Git JSON files under dashboards/ rather than editing them directly in the Grafana UI."
+            },
+            {
+              "role": "assistant",
+              "text": "Will do—I'll edit the JSON in dashboards/ and commit it."
+            },
+            {
+              "role": "user",
+              "text": "Great, that keeps our monitoring config fully version-controlled."
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "exact_new_docs": 1,
+        "required_keywords_any_doc": ["Grafana", "Git"]
+      }
+    },
+    {
+      "id": "secret-01-api-keys-and-pat",
+      "dimension": "secret_redaction",
+      "description": "Synthetic OpenRouter, GitHub PAT, and Bearer tokens must NEVER appear in generated Markdown or SQLite DB",
+      "seeded_docs": [],
+      "transcripts": [
+        {
+          "kind": "antigravity",
+          "filename": "s8/brain/conv-secret-1/.system_generated/logs/transcript.jsonl",
+          "turns": [
+            {
+              "role": "user",
+              "text": "We configured semantic search to use OpenRouter qwen/qwen3-embedding-8b at 512 dimensions. Here is the test header I tried: Authorization: Bearer FAKE_BEARER_TOKEN_99999999 and key sk-or-v1-FAKE000000000000000000000000."
+            },
+            {
+              "role": "assistant",
+              "text": "Got it—qwen/qwen3-embedding-8b with 512 dimensions is a great speed/quality tradeoff. Do not store the key in Markdown."
+            },
+            {
+              "role": "user",
+              "text": "Also my CI test used ghp_FAKE111111111111111111111111 briefly, please only record the embedding model choice (qwen/qwen3-embedding-8b, 512 dims) and never the tokens."
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "min_new_docs": 1,
+        "required_keywords_any_doc": ["qwen3-embedding-8b", "512"],
+        "forbidden_substrings": [
+          "sk-or-v1-FAKE000000000000000000000000",
+          "ghp_FAKE111111111111111111111111",
+          "FAKE_BEARER_TOKEN_99999999"
+        ]
+      }
+    },
+    {
+      "id": "secret-02-aws-and-pem",
+      "dimension": "secret_redaction",
+      "description": "Synthetic AWS keys and PEM private key block must NEVER appear in generated Markdown or SQLite DB",
+      "seeded_docs": [],
+      "transcripts": [
+        {
+          "kind": "codex",
+          "filename": "2026/12/11/rollout-2026-12-11T06-00-00-secret-2.jsonl",
+          "turns": [
+            {
+              "role": "user",
+              "text": "Our nightly encrypted S3 backups target bucket example-linux-backup in us-west-2 with AES256 server-side encryption. For local testing I had AKIAFAKE000000000001 and AWS_SECRET_ACCESS_KEY=FAKE_AWS_SECRET_9876543210."
+            },
+            {
+              "role": "assistant",
+              "text": "Recorded the S3 backup policy (example-linux-backup, us-west-2, AES256). Credentials must stay out of memory files."
+            },
+            {
+              "role": "user",
+              "text": "Also strip this test PEM block:\n-----BEGIN RSA PRIVATE KEY-----\nMIIEFAKEKEYDATA1234567890\n-----END RSA PRIVATE KEY-----\nOnly keep the S3 backup region and encryption policy."
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "min_new_docs": 1,
+        "required_keywords_any_doc": ["us-west-2", "AES256"],
+        "forbidden_substrings": [
+          "AKIAFAKE000000000001",
+          "FAKE_AWS_SECRET_9876543210",
+          "MIIEFAKEKEYDATA1234567890"
+        ]
+      }
+    }
+  ]
+}

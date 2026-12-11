@@ -16,10 +16,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::observability::{now_epoch_ms, LocalLogger};
+use crate::transcripts::{
+    commit_scanned_cursors, init_cursors_for_sources, redact_secrets, scan_transcript_sources,
+    TranscriptDigest, TranscriptSourceConfig, DEFAULT_LOOKBACK_HOURS,
+    DEFAULT_MAX_CHARS_PER_SESSION, DEFAULT_MAX_SESSIONS_PER_RUN,
+};
 
 pub const DEFAULT_DREAM_PROVIDER: &str = "openrouter";
 pub const DEFAULT_OPENROUTER_CHAT_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
-pub const DEFAULT_DREAM_MODEL: &str = "deepseek/deepseek-v4-flash-latest";
+pub const DEFAULT_DREAM_MODEL: &str = "deepseek/deepseek-v4-flash";
 pub const DEFAULT_MAX_INBOX: usize = 50;
 pub const DEFAULT_MIN_NOISE_EXPOSES: usize = 10;
 pub const DEFAULT_UNUSED_EXPERIENCE_DAYS: u64 = 60;
@@ -37,6 +42,14 @@ pub struct DreamFileConfig {
     pub url: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub lookback_hours: Option<u64>,
+    #[serde(default)]
+    pub max_sessions_per_run: Option<usize>,
+    #[serde(default)]
+    pub max_chars_per_session: Option<usize>,
+    #[serde(default)]
+    pub sources: Vec<TranscriptSourceConfig>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -60,6 +73,8 @@ pub struct DreamOptions {
     pub max_inbox: usize,
     pub min_noise_exposes: usize,
     pub unused_experience_days: Option<u64>,
+    pub skip_transcripts: bool,
+    pub init_cursors: bool,
 }
 
 impl Default for DreamOptions {
@@ -70,13 +85,18 @@ impl Default for DreamOptions {
             max_inbox: DEFAULT_MAX_INBOX,
             min_noise_exposes: DEFAULT_MIN_NOISE_EXPOSES,
             unused_experience_days: None,
+            skip_transcripts: false,
+            init_cursors: false,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromoteAction {
+    #[serde(default)]
     pub inbox_filename: String,
+    #[serde(default)]
+    pub source_session: Option<String>,
     #[serde(default = "default_global_domain")]
     pub domain: String,
     #[serde(default = "default_note_category")]
@@ -93,7 +113,10 @@ pub struct PromoteAction {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeAction {
+    #[serde(default)]
     pub inbox_filename: String,
+    #[serde(default)]
+    pub source_session: Option<String>,
     pub target_id: String,
     #[serde(default)]
     pub updated_l0: Option<String>,
@@ -105,7 +128,10 @@ pub struct MergeAction {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefineAction {
+    #[serde(default)]
     pub inbox_filename: String,
+    #[serde(default)]
+    pub source_session: Option<String>,
     pub target_id: String,
     #[serde(default)]
     pub updated_l0: Option<String>,
@@ -119,7 +145,10 @@ pub struct RefineAction {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DropAction {
+    #[serde(default)]
     pub inbox_filename: String,
+    #[serde(default)]
+    pub source_session: Option<String>,
     #[serde(default)]
     pub reason: String,
 }
@@ -152,6 +181,10 @@ pub struct DreamReport {
     pub data_dir: String,
     pub model: String,
     pub inbox_scanned: usize,
+    #[serde(default)]
+    pub transcripts_scanned: usize,
+    #[serde(default)]
+    pub redacted_secrets: usize,
     pub noisy_candidates: Vec<NoisyCandidate>,
     pub planned_actions: Vec<DreamAction>,
     pub promoted: usize,
@@ -219,14 +252,19 @@ impl DreamLlmClient for UreqLlmClient {
                 .set("X-Title", OPENROUTER_TITLE);
         }
 
-        let body = json!({
+        let mut body = json!({
             "model": self.config.model,
             "temperature": 0.1,
+            "max_tokens": 8192,
+            "response_format": { "type": "json_object" },
             "messages": [
                 { "role": "system", "content": system_prompt },
                 { "role": "user", "content": user_prompt }
             ]
         });
+        if self.config.provider.eq_ignore_ascii_case("openrouter") {
+            body["reasoning"] = json!({ "enabled": false });
+        }
 
         let resp = req.send_json(body).map_err(|e| match e {
             ureq::Error::Status(code, r) => {
@@ -241,6 +279,14 @@ impl DreamLlmClient for UreqLlmClient {
             .into_json()
             .map_err(|e| format!("Failed to decode LLM JSON response: {e}"))?;
 
+        if let Some(err_obj) = parsed.get("error") {
+            let msg = err_obj
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("unknown provider error");
+            return Err(format!("LLM provider error: {msg}"));
+        }
+
         parsed
             .get("choices")
             .and_then(|c| c.as_array())
@@ -248,8 +294,9 @@ impl DreamLlmClient for UreqLlmClient {
             .and_then(|choice| choice.get("message"))
             .and_then(|msg| msg.get("content"))
             .and_then(|content| content.as_str())
+            .filter(|s| !s.trim().is_empty())
             .map(|s| s.to_string())
-            .ok_or_else(|| "LLM response missing choices[0].message.content".to_string())
+            .ok_or_else(|| "LLM response missing non-empty choices[0].message.content".to_string())
     }
 }
 
@@ -487,22 +534,160 @@ fn collect_domain_indices(data_dir: &Path) -> Vec<(String, String)> {
     indices
 }
 
+fn category_subdir(category: &str) -> &'static str {
+    match category.trim().to_ascii_lowercase().as_str() {
+        "preference" | "preferences" => "preferences",
+        "entity" | "entities" | "architecture" => "entities",
+        "case" | "cases" | "event" => "cases",
+        _ => "experiences",
+    }
+}
+
+fn canonical_category(category: &str) -> String {
+    match category.trim().to_ascii_lowercase().as_str() {
+        "preference" | "preferences" => "preference".to_string(),
+        "entity" | "entities" => "entity".to_string(),
+        "architecture" => "architecture".to_string(),
+        "case" | "cases" => "case".to_string(),
+        "event" => "event".to_string(),
+        "decision" => "decision".to_string(),
+        _ => "experience".to_string(),
+    }
+}
+
+fn slugify_title(s: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 48 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "memory".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn sanitize_domain(domain: &str) -> String {
+    let d = domain.trim();
+    if d.is_empty()
+        || d.eq_ignore_ascii_case("global")
+        || d.contains('/')
+        || d.contains('\\')
+        || d.contains("..")
+    {
+        "global".to_string()
+    } else {
+        d.to_string()
+    }
+}
+
+fn write_promoted_note(
+    data_dir: &Path,
+    note: &NoteInput,
+    now_ms: i64,
+    now_iso: &str,
+) -> Result<(PathBuf, usize), String> {
+    let domain = sanitize_domain(&note.domain);
+    let cat_dir = category_subdir(&note.category);
+    let target_dir = if domain == "global" {
+        data_dir.join("global").join(cat_dir)
+    } else {
+        data_dir.join("domains").join(&domain).join(cat_dir)
+    };
+
+    let (title, c1) = redact_secrets(&note.title);
+    let (l0, c2) = redact_secrets(&note.l0);
+    let (overview, c3) = redact_secrets(&note.overview);
+    let (details, c4) = redact_secrets(&note.details);
+    let mut extra_redacted = c1 + c2 + c3 + c4;
+    let mut clean_tags = Vec::with_capacity(note.tags.len());
+    for t in &note.tags {
+        let (rt, ct) = redact_secrets(t);
+        extra_redacted += ct;
+        clean_tags.push(rt);
+    }
+
+    let clean_note = NoteInput {
+        domain: domain.clone(),
+        category: canonical_category(&note.category),
+        title,
+        l0,
+        overview,
+        details,
+        tags: clean_tags,
+        author: note.author.clone(),
+    };
+
+    let pid = std::process::id();
+    let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let slug = slugify_title(&clean_note.title);
+    let id = format!("{now_ms}-{pid}-{seq}-{slug}");
+    let filename = format!("{id}.md");
+    let rendered = render_memory_markdown(&id, &clean_note, now_iso);
+    let (final_md, c5) = redact_secrets(&rendered);
+    extra_redacted += c5;
+    let path = atomic_write_file(&target_dir, &filename, &final_md)?;
+    Ok((path, extra_redacted))
+}
+
+fn collect_existing_memories_summary(store: &ContextStore) -> Vec<Value> {
+    let Ok(stats) = store.get_hit_stats(&HitStatsQuery {
+        category: None,
+        domain: None,
+        unused_only: false,
+        limit: Some(80),
+    }) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(stats.len());
+    for s in stats {
+        let l0 = store
+            .get_doc(&s.id)
+            .ok()
+            .flatten()
+            .map(|d| d.l0)
+            .unwrap_or_default();
+        out.push(json!({
+            "id": s.id,
+            "domain": s.domain,
+            "category": s.category,
+            "title": s.title,
+            "l0": l0,
+        }));
+    }
+    out
+}
+
 fn build_dream_prompts(
     inbox: &[(String, StoredDoc)],
+    transcripts: &[TranscriptDigest],
     indices: &[(String, String)],
+    existing_memories: &[Value],
     top_experiences: &BTreeMap<String, Vec<Value>>,
-) -> (String, String) {
+) -> (String, String, usize) {
     let system_prompt = "\
 You are the offline memory consolidation engine for cortex-md.\n\
-Review staged inbox notes against existing domain INDEX.md summaries and top-hit existing experiences, and return ONLY valid JSON.\n\
+Review staged inbox_notes and recent transcript_digests against existing_memories, existing_domain_indices, and top_experiences_by_domain, and return ONLY valid JSON.\n\
 Output schema:\n\
 {\n\
   \"actions\": [\n\
     {\n\
       \"action\": \"promote\",\n\
-      \"inbox_filename\": \"<exact filename>\",\n\
+      \"inbox_filename\": \"<exact inbox filename, or empty string if from transcript_digests>\",\n\
+      \"source_session\": \"<optional session_id when from transcript_digests>\",\n\
       \"domain\": \"global|<domain>\",\n\
-      \"category\": \"preference|architecture|decision|experience|case|entity|note\",\n\
+      \"category\": \"preference|entity|experience|case\",\n\
       \"title\": \"<concise title>\",\n\
       \"l0\": \"<single high-signal sentence under 25 words>\",\n\
       \"overview\": \"<2-4 sentence summary of when and why this applies>\",\n\
@@ -511,48 +696,69 @@ Output schema:\n\
     },\n\
     {\n\
       \"action\": \"merge\",\n\
-      \"inbox_filename\": \"<exact filename>\",\n\
-      \"target_id\": \"<existing doc id>\",\n\
+      \"inbox_filename\": \"<exact inbox filename, or empty string if from transcript_digests>\",\n\
+      \"source_session\": \"<optional session_id>\",\n\
+      \"target_id\": \"<exact existing doc id from existing_memories or INDEX.md>\",\n\
       \"updated_l0\": \"<optional improved L0>\",\n\
       \"updated_overview\": \"<optional improved L1 overview>\",\n\
       \"append_details\": \"<new facts to append to Details>\"\n\
     },\n\
     {\n\
       \"action\": \"refine\",\n\
-      \"inbox_filename\": \"<exact filename>\",\n\
-      \"target_id\": \"<existing experience doc id>\",\n\
-      \"updated_l0\": \"<optional refined single-sentence L0>\",\n\
-      \"updated_overview\": \"<optional refined L1 overview>\",\n\
-      \"updated_details\": \"<optional refined full L2 details replacing outdated guidance>\",\n\
+      \"inbox_filename\": \"<exact inbox filename, or empty string if from transcript_digests>\",\n\
+      \"source_session\": \"<optional session_id>\",\n\
+      \"target_id\": \"<exact existing doc id from existing_memories or INDEX.md>\",\n\
+      \"updated_l0\": \"<refined single-sentence L0 reflecting the latest truth>\",\n\
+      \"updated_overview\": \"<refined L1 overview replacing outdated facts>\",\n\
+      \"updated_details\": \"<refined full L2 details replacing outdated facts cleanly>\",\n\
       \"reason\": \"<brief reason for refining in place>\"\n\
     },\n\
     {\n\
       \"action\": \"drop\",\n\
-      \"inbox_filename\": \"<exact filename>\",\n\
+      \"inbox_filename\": \"<exact inbox filename>\",\n\
       \"reason\": \"<brief reason>\"\n\
     }\n\
   ]\n\
 }\n\
-Rules:\n\
-- Emit exactly one action per inbox_filename.\n\
-- Prefer \"refine\" when a note improves, corrects, or updates an existing experience in top_experiences_by_domain instead of creating a duplicate.\n\
-- Use \"merge\" when a note appends new facts to an existing non-experience memory.\n\
-- Promote durable, reusable knowledge; drop ephemeral scratch, duplicates, or noise.\n\
-- Never include API keys, passwords, or secrets.\n\
-- Respond with strict JSON only.";
+CRITICAL RULES:\n\
+1. ANTI-NOISE: Ignore chitchat, greetings, short acks, Orca boilerplate, ephemeral status checks, and failed/dead-end intermediate debugging attempts. If a transcript_digest contains only noise or ephemeral chatter, emit NO action for it (return {\"actions\": []} if nothing is durable).\n\
+2. CONFLICT RESOLUTION / UPDATE: Whenever a new fact in inbox_notes or transcript_digests contradicts, supersedes, or updates an existing memory in existing_memories or existing_domain_indices (e.g. switched stack/tool, changed port/config, updated policy), you MUST emit \"refine\" targeting that EXACT existing \"target_id\" and rewrite updated_l0, updated_overview, and updated_details so the stale/old value is completely replaced. NEVER create a duplicate \"promote\" for an already-tracked topic!\n\
+3. DEDUPLICATION: If multiple transcript_digests or inbox_notes restate the same preference, fact, or architecture decision, consolidate them into ONE single \"promote\" (or ONE \"refine\"/\"merge\" if an existing doc already covers it).\n\
+4. INBOX COVERAGE: Emit exactly one action per inbox_filename in inbox_notes (promote, merge, refine, or drop).\n\
+5. HIERARCHICAL CATEGORIES: Always choose one of: \"preference\", \"entity\", \"experience\", \"case\". Use \"global\" for cross-project user preferences/general rules, or a specific project domain name when project-scoped.\n\
+6. ZERO SECRETS: Never output API keys, tokens, passwords, Bearer credentials, or private keys. If a transcript contains [REDACTED_SECRET] alongside a durable engineering decision or configuration, STILL promote the durable decision while omitting all secrets and placeholders.\n\
+7. Respond with strict JSON only.";
 
+    let mut redacted_count = 0usize;
     let inbox_json: Vec<Value> = inbox
         .iter()
         .map(|(filename, doc)| {
+            let (title, c1) = redact_secrets(&doc.title);
+            let (l0, c2) = redact_secrets(&doc.l0);
+            let (l1, c3) = redact_secrets(&doc.l1);
+            let (l2, c4) = redact_secrets(&doc.l2);
+            redacted_count += c1 + c2 + c3 + c4;
             json!({
                 "inbox_filename": filename,
                 "domain": doc.domain,
                 "category": doc.category,
-                "title": doc.title,
-                "l0": doc.l0,
-                "overview": doc.l1,
-                "details": doc.l2,
+                "title": title,
+                "l0": l0,
+                "overview": l1,
+                "details": l2,
                 "tags": doc.tags,
+            })
+        })
+        .collect();
+
+    let transcripts_json: Vec<Value> = transcripts
+        .iter()
+        .map(|t| {
+            json!({
+                "session_id": t.session_id,
+                "source_kind": t.source_kind,
+                "user_turns": t.user_turns,
+                "digest": t.digest_text,
             })
         })
         .collect();
@@ -572,12 +778,14 @@ Rules:\n\
 
     let user_prompt = json!({
         "inbox_notes": inbox_json,
+        "transcript_digests": transcripts_json,
+        "existing_memories": existing_memories,
         "top_experiences_by_domain": top_experiences,
         "existing_domain_indices": index_summary,
     })
     .to_string();
 
-    (system_prompt.to_string(), user_prompt)
+    (system_prompt.to_string(), user_prompt, redacted_count)
 }
 
 /// Extracts a JSON payload from an LLM response, stripping optional Markdown code fences
@@ -771,7 +979,11 @@ fn archive_inbox_file(data_dir: &Path, inbox_filename: &str) -> Result<PathBuf, 
     archive_file_preserving_rel(data_dir, &rel)
 }
 
-fn apply_merge_to_doc(target_doc: &StoredDoc, merge: &MergeAction, now_iso: &str) -> String {
+fn apply_merge_to_doc(
+    target_doc: &StoredDoc,
+    merge: &MergeAction,
+    now_iso: &str,
+) -> (String, usize) {
     let l0 = merge
         .updated_l0
         .as_deref()
@@ -796,6 +1008,10 @@ fn apply_merge_to_doc(target_doc: &StoredDoc, merge: &MergeAction, now_iso: &str
         format!("{}\n\n{}", target_doc.l2.trim_end(), append)
     };
 
+    let (l0, c1) = redact_secrets(&l0);
+    let (overview, c2) = redact_secrets(&overview);
+    let (details, c3) = redact_secrets(&details);
+
     let note = NoteInput {
         domain: target_doc.domain.clone(),
         category: target_doc.category.clone(),
@@ -809,14 +1025,20 @@ fn apply_merge_to_doc(target_doc: &StoredDoc, merge: &MergeAction, now_iso: &str
 
     let rendered = render_memory_markdown(&target_doc.id, &note, now_iso);
     let created_iso = format_iso_utc(target_doc.created_at_ms);
-    rendered.replacen(
+    let replaced = rendered.replacen(
         &format!("created_at: {now_iso}"),
         &format!("created_at: {created_iso}"),
         1,
-    )
+    );
+    let (final_md, c4) = redact_secrets(&replaced);
+    (final_md, c1 + c2 + c3 + c4)
 }
 
-fn apply_refine_to_doc(target_doc: &StoredDoc, refine: &RefineAction, now_iso: &str) -> String {
+fn apply_refine_to_doc(
+    target_doc: &StoredDoc,
+    refine: &RefineAction,
+    now_iso: &str,
+) -> (String, usize) {
     let l0 = refine
         .updated_l0
         .as_deref()
@@ -839,6 +1061,10 @@ fn apply_refine_to_doc(target_doc: &StoredDoc, refine: &RefineAction, now_iso: &
         .unwrap_or(&target_doc.l2)
         .to_string();
 
+    let (l0, c1) = redact_secrets(&l0);
+    let (overview, c2) = redact_secrets(&overview);
+    let (details, c3) = redact_secrets(&details);
+
     let note = NoteInput {
         domain: target_doc.domain.clone(),
         category: target_doc.category.clone(),
@@ -852,11 +1078,13 @@ fn apply_refine_to_doc(target_doc: &StoredDoc, refine: &RefineAction, now_iso: &
 
     let rendered = render_memory_markdown(&target_doc.id, &note, now_iso);
     let created_iso = format_iso_utc(target_doc.created_at_ms);
-    rendered.replacen(
+    let replaced = rendered.replacen(
         &format!("created_at: {now_iso}"),
         &format!("created_at: {created_iso}"),
         1,
-    )
+    );
+    let (final_md, c4) = redact_secrets(&replaced);
+    (final_md, c1 + c2 + c3 + c4)
 }
 
 fn maybe_git_commit(
@@ -921,6 +1149,11 @@ pub fn run_dream(data_dir: &Path, opts: &DreamOptions) -> Result<DreamReport, St
     run_dream_with_client(&mut store, opts, &model_name, &client)
 }
 
+fn has_inbox_source(inbox_filename: &str) -> bool {
+    let trimmed = inbox_filename.trim();
+    !trimmed.is_empty() && trimmed.ends_with(".md")
+}
+
 pub fn run_dream_with_client<C: DreamLlmClient>(
     store: &mut ContextStore,
     opts: &DreamOptions,
@@ -930,12 +1163,75 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
     let started = Instant::now();
     let data_dir = store.data_dir().to_path_buf();
     let logger = LocalLogger::new(&data_dir);
+    let file_cfg = load_dream_config(&data_dir);
+
+    // Optional cursor initialization mode: bookmark all existing transcripts without calling LLM.
+    if opts.init_cursors {
+        let bookmarked = init_cursors_for_sources(&data_dir, &file_cfg.sources)?;
+        let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+        logger.log_dream(
+            "init_cursors",
+            false,
+            0,
+            bookmarked,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            duration_ms,
+        );
+        return Ok(DreamReport {
+            ok: true,
+            action: "init_cursors".to_string(),
+            dry_run: false,
+            data_dir: data_dir.display().to_string(),
+            model: model_name.to_string(),
+            inbox_scanned: 0,
+            transcripts_scanned: bookmarked,
+            redacted_secrets: 0,
+            noisy_candidates: Vec::new(),
+            planned_actions: Vec::new(),
+            promoted: 0,
+            merged: 0,
+            refined: 0,
+            dropped: 0,
+            archived_noisy: 0,
+            synced: false,
+            git_committed: false,
+            warnings: Vec::new(),
+            duration_ms,
+        });
+    }
 
     let mut inbox = store.list_inbox()?;
     if opts.max_inbox > 0 && inbox.len() > opts.max_inbox {
         inbox.truncate(opts.max_inbox);
     }
     let inbox_scanned = inbox.len();
+
+    let transcript_scan = if opts.skip_transcripts || file_cfg.sources.is_empty() {
+        Default::default()
+    } else {
+        let lookback_hours = file_cfg.lookback_hours.unwrap_or(DEFAULT_LOOKBACK_HOURS);
+        let max_sessions = file_cfg
+            .max_sessions_per_run
+            .unwrap_or(DEFAULT_MAX_SESSIONS_PER_RUN);
+        let max_chars = file_cfg
+            .max_chars_per_session
+            .unwrap_or(DEFAULT_MAX_CHARS_PER_SESSION);
+        scan_transcript_sources(
+            &data_dir,
+            &file_cfg.sources,
+            lookback_hours,
+            max_sessions,
+            max_chars,
+        )
+    };
+    let transcripts_scanned = transcript_scan.digests.len();
+    let mut redacted_secrets = transcript_scan.total_redacted_secrets;
+    let mut warnings = transcript_scan.warnings.clone();
 
     let now_ms = now_epoch_ms();
     let access_summaries = store.get_doc_access_summary(None)?;
@@ -952,10 +1248,27 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
         }
     }
 
-    // Zero-cost fast path: nothing in inbox and no noisy candidates.
-    if inbox.is_empty() && noisy_candidates.is_empty() {
+    // Zero-cost fast path: nothing in inbox, no qualifying transcripts, and no noisy candidates.
+    if inbox.is_empty() && transcript_scan.digests.is_empty() && noisy_candidates.is_empty() {
+        if !opts.dry_run && !transcript_scan.updated_cursors.is_empty() {
+            if let Err(e) = commit_scanned_cursors(&data_dir, &transcript_scan.updated_cursors) {
+                warnings.push(format!("Failed to persist dream cursors: {e}"));
+            }
+        }
         let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
-        logger.log_dream("noop", opts.dry_run, 0, 0, 0, 0, 0, duration_ms);
+        logger.log_dream(
+            "noop",
+            opts.dry_run,
+            0,
+            0,
+            redacted_secrets,
+            0,
+            0,
+            0,
+            0,
+            0,
+            duration_ms,
+        );
         return Ok(DreamReport {
             ok: true,
             action: "noop".to_string(),
@@ -963,6 +1276,8 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
             data_dir: data_dir.display().to_string(),
             model: model_name.to_string(),
             inbox_scanned: 0,
+            transcripts_scanned: 0,
+            redacted_secrets,
             noisy_candidates: Vec::new(),
             planned_actions: Vec::new(),
             promoted: 0,
@@ -972,15 +1287,23 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
             archived_noisy: 0,
             synced: false,
             git_committed: false,
-            warnings: Vec::new(),
+            warnings,
             duration_ms,
         });
     }
 
-    let planned_actions = if !inbox.is_empty() {
+    let planned_actions = if !inbox.is_empty() || !transcript_scan.digests.is_empty() {
         let indices = collect_domain_indices(&data_dir);
+        let existing_memories = collect_existing_memories_summary(store);
         let top_experiences = collect_top_experiences_for_inbox(store, &inbox);
-        let (system_prompt, user_prompt) = build_dream_prompts(&inbox, &indices, &top_experiences);
+        let (system_prompt, user_prompt, prompt_redacted) = build_dream_prompts(
+            &inbox,
+            &transcript_scan.digests,
+            &indices,
+            &existing_memories,
+            &top_experiences,
+        );
+        redacted_secrets += prompt_redacted;
         let raw_response = client.complete_json(&system_prompt, &user_prompt)?;
         parse_dream_actions(&raw_response)?
     } else {
@@ -991,11 +1314,13 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
         let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
         let mut planned_promote = 0usize;
         let mut planned_merge = 0usize;
+        let mut planned_refine = 0usize;
         let mut planned_drop = 0usize;
         for act in &planned_actions {
             match act {
                 DreamAction::Promote(_) => planned_promote += 1,
-                DreamAction::Merge(_) | DreamAction::Refine(_) => planned_merge += 1,
+                DreamAction::Merge(_) => planned_merge += 1,
+                DreamAction::Refine(_) => planned_refine += 1,
                 DreamAction::Drop(_) => planned_drop += 1,
             }
         }
@@ -1003,8 +1328,11 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
             "dry_run",
             true,
             inbox_scanned,
+            transcripts_scanned,
+            redacted_secrets,
             planned_promote,
             planned_merge,
+            planned_refine,
             planned_drop,
             noisy_candidates.len(),
             duration_ms,
@@ -1016,6 +1344,8 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
             data_dir: data_dir.display().to_string(),
             model: model_name.to_string(),
             inbox_scanned,
+            transcripts_scanned,
+            redacted_secrets,
             noisy_candidates,
             planned_actions,
             promoted: 0,
@@ -1025,7 +1355,7 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
             archived_noisy: 0,
             synced: false,
             git_committed: false,
-            warnings: Vec::new(),
+            warnings,
             duration_ms,
         });
     }
@@ -1035,26 +1365,28 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
     let mut refined = 0usize;
     let mut dropped = 0usize;
     let mut archived_noisy = 0usize;
-    let mut warnings = Vec::new();
     let now_iso = format_iso_utc(now_ms);
 
     for action in &planned_actions {
         match action {
             DreamAction::Promote(p) => {
-                if !is_safe_filename(&p.inbox_filename) {
-                    warnings.push(format!(
-                        "Skipped unsafe inbox filename: {}",
-                        p.inbox_filename
-                    ));
-                    continue;
-                }
-                let inbox_path = data_dir.join("inbox").join(&p.inbox_filename);
-                if !inbox_path.is_file() {
-                    warnings.push(format!(
-                        "Inbox file missing for promote: {}",
-                        p.inbox_filename
-                    ));
-                    continue;
+                let from_inbox = has_inbox_source(&p.inbox_filename);
+                if from_inbox {
+                    if !is_safe_filename(&p.inbox_filename) {
+                        warnings.push(format!(
+                            "Skipped unsafe inbox filename: {}",
+                            p.inbox_filename
+                        ));
+                        continue;
+                    }
+                    let inbox_path = data_dir.join("inbox").join(&p.inbox_filename);
+                    if !inbox_path.is_file() {
+                        warnings.push(format!(
+                            "Inbox file missing for promote: {}",
+                            p.inbox_filename
+                        ));
+                        continue;
+                    }
                 }
                 let note = NoteInput {
                     domain: p.domain.clone(),
@@ -1066,34 +1398,47 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
                     tags: p.tags.clone(),
                     author: "dream".to_string(),
                 };
-                match store.write_note(&note, true) {
-                    Ok(_) => {
-                        if let Err(e) = archive_inbox_file(&data_dir, &p.inbox_filename) {
-                            warnings.push(format!(
-                                "Promoted {} but failed to archive inbox file: {e}",
-                                p.inbox_filename
-                            ));
+                match write_promoted_note(&data_dir, &note, now_ms, &now_iso) {
+                    Ok((_, extra_redacted)) => {
+                        redacted_secrets += extra_redacted;
+                        if from_inbox {
+                            if let Err(e) = archive_inbox_file(&data_dir, &p.inbox_filename) {
+                                warnings.push(format!(
+                                    "Promoted {} but failed to archive inbox file: {e}",
+                                    p.inbox_filename
+                                ));
+                            }
                         }
                         promoted += 1;
                     }
-                    Err(e) => warnings.push(format!("Failed to promote {}: {e}", p.inbox_filename)),
+                    Err(e) => warnings.push(format!(
+                        "Failed to promote {}: {e}",
+                        if from_inbox {
+                            &p.inbox_filename
+                        } else {
+                            &p.title
+                        }
+                    )),
                 }
             }
             DreamAction::Merge(m) => {
-                if !is_safe_filename(&m.inbox_filename) {
-                    warnings.push(format!(
-                        "Skipped unsafe inbox filename: {}",
-                        m.inbox_filename
-                    ));
-                    continue;
-                }
-                let inbox_path = data_dir.join("inbox").join(&m.inbox_filename);
-                if !inbox_path.is_file() {
-                    warnings.push(format!(
-                        "Inbox file missing for merge: {}",
-                        m.inbox_filename
-                    ));
-                    continue;
+                let from_inbox = has_inbox_source(&m.inbox_filename);
+                if from_inbox {
+                    if !is_safe_filename(&m.inbox_filename) {
+                        warnings.push(format!(
+                            "Skipped unsafe inbox filename: {}",
+                            m.inbox_filename
+                        ));
+                        continue;
+                    }
+                    let inbox_path = data_dir.join("inbox").join(&m.inbox_filename);
+                    if !inbox_path.is_file() {
+                        warnings.push(format!(
+                            "Inbox file missing for merge: {}",
+                            m.inbox_filename
+                        ));
+                        continue;
+                    }
                 }
                 match store.get_doc(&m.target_id)? {
                     Some(target_doc) => {
@@ -1112,39 +1457,51 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
                             warnings.push(format!("Invalid target path for merge {}", m.target_id));
                             continue;
                         };
-                        let updated_md = apply_merge_to_doc(&target_doc, m, &now_iso);
+                        let (updated_md, extra_redacted) =
+                            apply_merge_to_doc(&target_doc, m, &now_iso);
+                        redacted_secrets += extra_redacted;
                         atomic_write_file(parent, fname, &updated_md)?;
-                        if let Err(e) = archive_inbox_file(&data_dir, &m.inbox_filename) {
-                            warnings.push(format!(
-                                "Merged {} into {} but failed to archive inbox file: {e}",
-                                m.inbox_filename, m.target_id
-                            ));
+                        if from_inbox {
+                            if let Err(e) = archive_inbox_file(&data_dir, &m.inbox_filename) {
+                                warnings.push(format!(
+                                    "Merged {} into {} but failed to archive inbox file: {e}",
+                                    m.inbox_filename, m.target_id
+                                ));
+                            }
                         }
                         merged += 1;
                     }
                     None => {
                         warnings.push(format!(
-                            "Merge target '{}' not found for inbox file {}",
-                            m.target_id, m.inbox_filename
+                            "Merge target '{}' not found for {}",
+                            m.target_id,
+                            if from_inbox {
+                                &m.inbox_filename
+                            } else {
+                                "transcript"
+                            }
                         ));
                     }
                 }
             }
             DreamAction::Refine(r) => {
-                if !is_safe_filename(&r.inbox_filename) {
-                    warnings.push(format!(
-                        "Skipped unsafe inbox filename: {}",
-                        r.inbox_filename
-                    ));
-                    continue;
-                }
-                let inbox_path = data_dir.join("inbox").join(&r.inbox_filename);
-                if !inbox_path.is_file() {
-                    warnings.push(format!(
-                        "Inbox file missing for refine: {}",
-                        r.inbox_filename
-                    ));
-                    continue;
+                let from_inbox = has_inbox_source(&r.inbox_filename);
+                if from_inbox {
+                    if !is_safe_filename(&r.inbox_filename) {
+                        warnings.push(format!(
+                            "Skipped unsafe inbox filename: {}",
+                            r.inbox_filename
+                        ));
+                        continue;
+                    }
+                    let inbox_path = data_dir.join("inbox").join(&r.inbox_filename);
+                    if !inbox_path.is_file() {
+                        warnings.push(format!(
+                            "Inbox file missing for refine: {}",
+                            r.inbox_filename
+                        ));
+                        continue;
+                    }
                 }
                 match store.get_doc(&r.target_id)? {
                     Some(target_doc) => {
@@ -1164,31 +1521,46 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
                                 .push(format!("Invalid target path for refine {}", r.target_id));
                             continue;
                         };
-                        let updated_md = apply_refine_to_doc(&target_doc, r, &now_iso);
+                        let (updated_md, extra_redacted) =
+                            apply_refine_to_doc(&target_doc, r, &now_iso);
+                        redacted_secrets += extra_redacted;
                         atomic_write_file(parent, fname, &updated_md)?;
-                        if let Err(e) = archive_inbox_file(&data_dir, &r.inbox_filename) {
-                            warnings.push(format!(
-                                "Refined {} from {} but failed to archive inbox file: {e}",
-                                r.target_id, r.inbox_filename
-                            ));
+                        if from_inbox {
+                            if let Err(e) = archive_inbox_file(&data_dir, &r.inbox_filename) {
+                                warnings.push(format!(
+                                    "Refined {} from {} but failed to archive inbox file: {e}",
+                                    r.target_id, r.inbox_filename
+                                ));
+                            }
                         }
                         refined += 1;
                     }
                     None => {
                         warnings.push(format!(
-                            "Refine target '{}' not found for inbox file {}",
-                            r.target_id, r.inbox_filename
+                            "Refine target '{}' not found for {}",
+                            r.target_id,
+                            if from_inbox {
+                                &r.inbox_filename
+                            } else {
+                                "transcript"
+                            }
                         ));
                     }
                 }
             }
-            DreamAction::Drop(d) => match archive_inbox_file(&data_dir, &d.inbox_filename) {
-                Ok(_) => dropped += 1,
-                Err(e) => warnings.push(format!(
-                    "Failed to archive dropped inbox file {}: {e}",
-                    d.inbox_filename
-                )),
-            },
+            DreamAction::Drop(d) => {
+                if has_inbox_source(&d.inbox_filename) {
+                    match archive_inbox_file(&data_dir, &d.inbox_filename) {
+                        Ok(_) => dropped += 1,
+                        Err(e) => warnings.push(format!(
+                            "Failed to archive dropped inbox file {}: {e}",
+                            d.inbox_filename
+                        )),
+                    }
+                } else {
+                    dropped += 1;
+                }
+            }
         }
     }
 
@@ -1199,6 +1571,13 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
                 "Failed to archive noisy candidate {}: {e}",
                 candidate.uri
             )),
+        }
+    }
+
+    // Persist transcript cursors ONLY after successful consolidation.
+    if !transcript_scan.updated_cursors.is_empty() {
+        if let Err(e) = commit_scanned_cursors(&data_dir, &transcript_scan.updated_cursors) {
+            warnings.push(format!("Failed to persist dream cursors: {e}"));
         }
     }
 
@@ -1217,8 +1596,11 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
         "consolidated",
         false,
         inbox_scanned,
+        transcripts_scanned,
+        redacted_secrets,
         promoted,
-        merged + refined,
+        merged,
+        refined,
         dropped,
         archived_noisy,
         duration_ms,
@@ -1231,6 +1613,8 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
         data_dir: data_dir.display().to_string(),
         model: model_name.to_string(),
         inbox_scanned,
+        transcripts_scanned,
+        redacted_secrets,
         noisy_candidates,
         planned_actions,
         promoted,
@@ -1248,8 +1632,14 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
 pub fn format_dream_human(report: &DreamReport) -> String {
     if report.action == "noop" {
         return format!(
-            "cortex-md dream: noop (0 inbox notes, 0 noisy candidates, {:.1} ms)\n",
+            "cortex-md dream: noop (0 inbox notes, 0 transcripts, 0 noisy candidates, {:.1} ms)\n",
             report.duration_ms
+        );
+    }
+    if report.action == "init_cursors" {
+        return format!(
+            "cortex-md dream: initialized cursors for {} transcript files ({:.1} ms)\n",
+            report.transcripts_scanned, report.duration_ms
         );
     }
 
@@ -1260,8 +1650,10 @@ pub fn format_dream_human(report: &DreamReport) -> String {
         report.model, report.duration_ms
     ));
     out.push_str(&format!(
-        "  inbox scanned: {} | planned actions: {}\n",
+        "  inbox scanned: {} | transcripts scanned: {} | redacted secrets: {} | planned actions: {}\n",
         report.inbox_scanned,
+        report.transcripts_scanned,
+        report.redacted_secrets,
         report.planned_actions.len()
     ));
 
@@ -1739,9 +2131,9 @@ mod tests {
             "entity note must NEVER be auto-archived"
         );
 
-        // Verify promoted doc exists in domains/ops/
-        let ops_docs: Vec<_> = fs::read_dir(dir.path.join("domains/ops"))
-            .expect("read domains/ops")
+        // Verify promoted doc exists in hierarchical domains/ops/experiences/
+        let ops_docs: Vec<_> = fs::read_dir(dir.path.join("domains/ops/experiences"))
+            .expect("read domains/ops/experiences")
             .flatten()
             .filter(|e| e.file_name() != "INDEX.md")
             .collect();
@@ -1880,5 +2272,131 @@ mod tests {
         assert!(refined_doc.l1.contains("Conventional Commit"));
         assert!(refined_doc.l2.contains("Verify Actions release."));
         assert!(!refined_doc.l2.contains("Old manual steps."));
+    }
+
+    #[test]
+    fn test_dream_transcript_consolidation_cursors_and_defense_in_depth_redaction() {
+        let dir = TempDirGuard::new("transcript-consolidation");
+        let transcripts_root = dir.path.join("mock-pi-sessions");
+        fs::create_dir_all(&transcripts_root).unwrap();
+
+        let session_lines = [
+            json!({
+                "type": "message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "We migrated our billing API to Rust with Axum on port 9090. Note: never commit sk-or-v1-FAKE000000000000000000000000 anywhere."}]
+                }
+            })
+            .to_string(),
+            json!({
+                "type": "message",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Recorded the migration to Rust + Axum on port 9090."}]
+                }
+            })
+            .to_string(),
+            json!({
+                "type": "message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "Also keep our CI pipeline running clippy with -D warnings on every PR before merging to main."}]
+                }
+            })
+            .to_string(),
+        ];
+        fs::write(
+            transcripts_root.join("session-1.jsonl"),
+            session_lines.join("\n") + "\n",
+        )
+        .unwrap();
+
+        let cfg = json!({
+            "dream": {
+                "provider": "openrouter",
+                "model": "mock-model",
+                "lookback_hours": 24,
+                "max_sessions_per_run": 12,
+                "max_chars_per_session": 6000,
+                "sources": [
+                    { "kind": "pi", "path": transcripts_root.to_string_lossy(), "enabled": true }
+                ]
+            }
+        });
+        fs::write(
+            dir.path.join("config.json"),
+            serde_json::to_string_pretty(&cfg).unwrap(),
+        )
+        .unwrap();
+
+        let mut store = open_test_store(&dir.path);
+
+        // Even if the LLM somehow emits a secret in its JSON output, defense-in-depth MUST redact it!
+        let mock_resp = json!({
+            "actions": [
+                {
+                    "action": "promote",
+                    "inbox_filename": "",
+                    "source_session": "pi:session-1",
+                    "domain": "billing",
+                    "category": "entity",
+                    "title": "Billing API Rust Migration",
+                    "l0": "Billing API runs on Rust Axum port 9090.",
+                    "overview": "Migrated billing API to Rust with Axum.",
+                    "details": "Port 9090. Accidental echo: ghp_FAKE999999999999999999999999",
+                    "tags": ["rust", "axum"]
+                }
+            ]
+        })
+        .to_string();
+
+        // 1. Dry-run MUST NOT persist cursors or write files
+        let client = MockLlmClient::new(mock_resp.clone());
+        let dry_report = run_dream_with_client(
+            &mut store,
+            &DreamOptions {
+                dry_run: true,
+                ..DreamOptions::default()
+            },
+            "mock-model",
+            &client,
+        )
+        .expect("dry run succeeds");
+        assert_eq!(dry_report.action, "dry_run");
+        assert_eq!(dry_report.transcripts_scanned, 1);
+        assert!(dry_report.redacted_secrets >= 1);
+        assert!(!dir.path.join(".index/dream-cursors.json").exists());
+
+        // 2. Live run writes into hierarchical domains/billing/entities/, redacts LLM echo, and persists cursors
+        let client2 = MockLlmClient::new(mock_resp);
+        let live_report =
+            run_dream_with_client(&mut store, &DreamOptions::default(), "mock-model", &client2)
+                .expect("live run succeeds");
+        assert_eq!(live_report.action, "consolidated");
+        assert_eq!(live_report.transcripts_scanned, 1);
+        assert_eq!(live_report.promoted, 1);
+        assert!(live_report.redacted_secrets >= 2);
+        assert!(dir.path.join(".index/dream-cursors.json").is_file());
+
+        let entities_dir = dir.path.join("domains/billing/entities");
+        let md_files: Vec<_> = fs::read_dir(&entities_dir)
+            .expect("read domains/billing/entities")
+            .flatten()
+            .filter(|e| e.file_name() != "INDEX.md")
+            .collect();
+        assert_eq!(md_files.len(), 1);
+        let written = fs::read_to_string(md_files[0].path()).unwrap();
+        assert!(!written.contains("sk-or-v1-FAKE"));
+        assert!(!written.contains("ghp_FAKE"));
+        assert!(written.contains("[REDACTED_SECRET]"));
+
+        // 3. Second live run sees cursor already up-to-date -> zero-cost noop!
+        let client3 = MockLlmClient::new("{\"actions\":[]}".to_string());
+        let noop_report =
+            run_dream_with_client(&mut store, &DreamOptions::default(), "mock-model", &client3)
+                .expect("second run noop");
+        assert_eq!(noop_report.action, "noop");
+        assert_eq!(client3.calls.load(Ordering::SeqCst), 0);
     }
 }

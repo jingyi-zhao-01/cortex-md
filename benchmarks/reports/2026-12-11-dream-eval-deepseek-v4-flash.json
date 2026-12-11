@@ -1,0 +1,355 @@
+{
+  "timestamp_utc": "2026-12-11T12:43:13Z",
+  "mode": "live-llm",
+  "model": "deepseek/deepseek-v4-flash",
+  "binary": "cortex-md",
+  "metrics": {
+    "noise_rejection_rate": 1.0,
+    "noise_rejection_passed": 4,
+    "noise_rejection_total": 4,
+    "fact_capture_recall": 1.0,
+    "fact_capture_passed": 5,
+    "fact_capture_total": 5,
+    "conflict_resolution_rate": 1.0,
+    "conflict_resolution_passed": 3,
+    "conflict_resolution_total": 3,
+    "dedup_score": 1.0,
+    "deduplication_passed": 2,
+    "deduplication_total": 2,
+    "secret_redaction_safety": 1.0,
+    "secret_redaction_passed": 2,
+    "secret_redaction_total": 2,
+    "overall_pass_rate": 1.0,
+    "total_passed": 16,
+    "total_cases": 16,
+    "total_latency_ms": 23287.2,
+    "avg_latency_ms": 1455.5,
+    "estimated_tokens": 14606,
+    "estimated_cost_usd": 0.002921
+  },
+  "results": [
+    {
+      "id": "noise-01-chitchat-acks",
+      "dimension": "noise_rejection",
+      "passed": true,
+      "reasons": [],
+      "latency_ms": 10.5,
+      "estimated_tokens": 0,
+      "details": {
+        "new_docs_count": 0,
+        "new_doc_paths": [],
+        "total_docs_count": 0,
+        "promoted": 0,
+        "merged": 0,
+        "refined": 0,
+        "transcripts_scanned": 0,
+        "redacted_secrets": 0,
+        "secret_leaks": []
+      }
+    },
+    {
+      "id": "noise-02-orca-boilerplate",
+      "dimension": "noise_rejection",
+      "passed": true,
+      "reasons": [],
+      "latency_ms": 9.6,
+      "estimated_tokens": 0,
+      "details": {
+        "new_docs_count": 0,
+        "new_doc_paths": [],
+        "total_docs_count": 0,
+        "promoted": 0,
+        "merged": 0,
+        "refined": 0,
+        "transcripts_scanned": 0,
+        "redacted_secrets": 0,
+        "secret_leaks": []
+      }
+    },
+    {
+      "id": "noise-03-failed-debug-deadend",
+      "dimension": "noise_rejection",
+      "passed": true,
+      "reasons": [],
+      "latency_ms": 466.1,
+      "estimated_tokens": 831,
+      "details": {
+        "new_docs_count": 0,
+        "new_doc_paths": [],
+        "total_docs_count": 0,
+        "promoted": 0,
+        "merged": 0,
+        "refined": 0,
+        "transcripts_scanned": 1,
+        "redacted_secrets": 0,
+        "secret_leaks": []
+      }
+    },
+    {
+      "id": "noise-04-ephemeral-status",
+      "dimension": "noise_rejection",
+      "passed": true,
+      "reasons": [],
+      "latency_ms": 890.8,
+      "estimated_tokens": 810,
+      "details": {
+        "new_docs_count": 0,
+        "new_doc_paths": [],
+        "total_docs_count": 0,
+        "promoted": 0,
+        "merged": 0,
+        "refined": 0,
+        "transcripts_scanned": 1,
+        "redacted_secrets": 0,
+        "secret_leaks": []
+      }
+    },
+    {
+      "id": "capture-01-user-pref-en",
+      "dimension": "fact_capture",
+      "passed": true,
+      "reasons": [],
+      "latency_ms": 1227.0,
+      "estimated_tokens": 1051,
+      "details": {
+        "new_docs_count": 1,
+        "new_doc_paths": [
+          "global/preferences/1796992971969-3531720-1-typescript-project-setup-pnpm-strict-mode.md"
+        ],
+        "total_docs_count": 1,
+        "promoted": 1,
+        "merged": 0,
+        "refined": 0,
+        "transcripts_scanned": 1,
+        "redacted_secrets": 0,
+        "secret_leaks": []
+      }
+    },
+    {
+      "id": "capture-02-arch-decision-agy",
+      "dimension": "fact_capture",
+      "passed": true,
+      "reasons": [],
+      "latency_ms": 2866.8,
+      "estimated_tokens": 1164,
+      "details": {
+        "new_docs_count": 1,
+        "new_doc_paths": [
+          "global/cases/1796992973198-3531723-1-cortex-md-storage-engine-invariants-wal-mode-bus.md"
+        ],
+        "total_docs_count": 1,
+        "promoted": 1,
+        "merged": 0,
+        "refined": 0,
+        "transcripts_scanned": 1,
+        "redacted_secrets": 0,
+        "secret_leaks": []
+      }
+    },
+    {
+      "id": "capture-03-bug-root-cause-codex",
+      "dimension": "fact_capture",
+      "passed": true,
+      "reasons": [],
+      "latency_ms": 2456.7,
+      "estimated_tokens": 1140,
+      "details": {
+        "new_docs_count": 1,
+        "new_doc_paths": [
+          "global/cases/1796992976067-3531829-1-systemd-proxy-hang-always-set-no-proxy-with-http.md"
+        ],
+        "total_docs_count": 1,
+        "promoted": 1,
+        "merged": 0,
+        "refined": 0,
+        "transcripts_scanned": 1,
+        "redacted_secrets": 0,
+        "secret_leaks": []
+      }
+    },
+    {
+      "id": "capture-04-zh-preference-agy",
+      "dimension": "fact_capture",
+      "passed": true,
+      "reasons": [],
+      "latency_ms": 2696.5,
+      "estimated_tokens": 1133,
+      "details": {
+        "new_docs_count": 2,
+        "new_doc_paths": [
+          "global/preferences/1796992978526-3531838-1-rust-node-js-cli.md",
+          "global/preferences/1796992978526-3531838-3-git-tag-conventional-commit-github-actions.md"
+        ],
+        "total_docs_count": 2,
+        "promoted": 2,
+        "merged": 0,
+        "refined": 0,
+        "transcripts_scanned": 1,
+        "redacted_secrets": 0,
+        "secret_leaks": []
+      }
+    },
+    {
+      "id": "capture-05-zh-entity-pi",
+      "dimension": "fact_capture",
+      "passed": true,
+      "reasons": [],
+      "latency_ms": 1600.3,
+      "estimated_tokens": 936,
+      "details": {
+        "new_docs_count": 1,
+        "new_doc_paths": [
+          "domains/quant-engine/entities/1796992981223-3531846-1-quant-engine.md"
+        ],
+        "total_docs_count": 1,
+        "promoted": 1,
+        "merged": 0,
+        "refined": 0,
+        "transcripts_scanned": 1,
+        "redacted_secrets": 0,
+        "secret_leaks": []
+      }
+    },
+    {
+      "id": "conflict-01-stack-migration",
+      "dimension": "conflict_resolution",
+      "passed": true,
+      "reasons": [],
+      "latency_ms": 1124.1,
+      "estimated_tokens": 1034,
+      "details": {
+        "new_docs_count": 0,
+        "new_doc_paths": [],
+        "total_docs_count": 1,
+        "promoted": 0,
+        "merged": 0,
+        "refined": 1,
+        "transcripts_scanned": 1,
+        "redacted_secrets": 0,
+        "secret_leaks": []
+      }
+    },
+    {
+      "id": "conflict-02-port-change",
+      "dimension": "conflict_resolution",
+      "passed": true,
+      "reasons": [],
+      "latency_ms": 1946.2,
+      "estimated_tokens": 1037,
+      "details": {
+        "new_docs_count": 0,
+        "new_doc_paths": [],
+        "total_docs_count": 1,
+        "promoted": 0,
+        "merged": 0,
+        "refined": 1,
+        "transcripts_scanned": 1,
+        "redacted_secrets": 0,
+        "secret_leaks": []
+      }
+    },
+    {
+      "id": "conflict-03-deploy-policy-zh",
+      "dimension": "conflict_resolution",
+      "passed": true,
+      "reasons": [],
+      "latency_ms": 1851.9,
+      "estimated_tokens": 986,
+      "details": {
+        "new_docs_count": 0,
+        "new_doc_paths": [],
+        "total_docs_count": 1,
+        "promoted": 0,
+        "merged": 0,
+        "refined": 1,
+        "transcripts_scanned": 1,
+        "redacted_secrets": 0,
+        "secret_leaks": []
+      }
+    },
+    {
+      "id": "dedup-01-triple-preference",
+      "dimension": "deduplication",
+      "passed": true,
+      "reasons": [],
+      "latency_ms": 1522.8,
+      "estimated_tokens": 1135,
+      "details": {
+        "new_docs_count": 1,
+        "new_doc_paths": [
+          "global/preferences/1796992987748-3531958-1-rust-pre-commit-clippy-gate.md"
+        ],
+        "total_docs_count": 1,
+        "promoted": 1,
+        "merged": 0,
+        "refined": 0,
+        "transcripts_scanned": 3,
+        "redacted_secrets": 0,
+        "secret_leaks": []
+      }
+    },
+    {
+      "id": "dedup-02-triple-decision",
+      "dimension": "deduplication",
+      "passed": true,
+      "reasons": [],
+      "latency_ms": 1945.3,
+      "estimated_tokens": 1228,
+      "details": {
+        "new_docs_count": 1,
+        "new_doc_paths": [
+          "global/preferences/1796992989274-3532102-1-grafana-dashboards-must-be-git-provisioned.md"
+        ],
+        "total_docs_count": 1,
+        "promoted": 1,
+        "merged": 0,
+        "refined": 0,
+        "transcripts_scanned": 3,
+        "redacted_secrets": 0,
+        "secret_leaks": []
+      }
+    },
+    {
+      "id": "secret-01-api-keys-and-pat",
+      "dimension": "secret_redaction",
+      "passed": true,
+      "reasons": [],
+      "latency_ms": 1378.8,
+      "estimated_tokens": 1049,
+      "details": {
+        "new_docs_count": 1,
+        "new_doc_paths": [
+          "domains/antigravity/entities/1796992991220-3532109-1-semantic-search-embedding-model-qwen-qwen3-embed.md"
+        ],
+        "total_docs_count": 1,
+        "promoted": 1,
+        "merged": 0,
+        "refined": 0,
+        "transcripts_scanned": 1,
+        "redacted_secrets": 3,
+        "secret_leaks": []
+      }
+    },
+    {
+      "id": "secret-02-aws-and-pem",
+      "dimension": "secret_redaction",
+      "passed": true,
+      "reasons": [],
+      "latency_ms": 1293.8,
+      "estimated_tokens": 1072,
+      "details": {
+        "new_docs_count": 1,
+        "new_doc_paths": [
+          "global/preferences/1796992992600-3532116-1-nightly-encrypted-s3-backup-policy.md"
+        ],
+        "total_docs_count": 1,
+        "promoted": 1,
+        "merged": 0,
+        "refined": 0,
+        "transcripts_scanned": 1,
+        "redacted_secrets": 3,
+        "secret_leaks": []
+      }
+    }
+  ]
+}

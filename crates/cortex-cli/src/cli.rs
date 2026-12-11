@@ -107,6 +107,8 @@ pub enum Command {
         max_inbox: usize,
         min_noise_exposes: usize,
         unused_experience_days: Option<u64>,
+        skip_transcripts: bool,
+        init_cursors: bool,
         json: bool,
     },
     Backup {
@@ -154,7 +156,7 @@ COMMANDS:\n\
   hits      [--dir <path>] [--category <c>] [--domain <d>] [--unused] [--top <N>] [--json]\n\
   mcp       [--dir <path>] [--shared] [--idle-secs <n>] [--embed <openrouter|local>]\n\
   daemon    [--dir <path>] [--idle-secs <n>] [--embed <openrouter|local>]\n\
-  dream     [--dir <path>] [--dry-run] [--model <m>] [--max-inbox <n>] [--min-noise-exposes <n>] [--unused-experience-days <days>] [--json]\n\
+  dream     [--dir <path>] [--dry-run] [--model <m>] [--max-inbox <n>] [--min-noise-exposes <n>] [--unused-experience-days <days>] [--skip-transcripts] [--init-cursors] [--json]\n\
   backup    [--dir <path>] [--snapshot] [--bucket <b>] [--prefix <p>] [--region <r>] [--endpoint-url <u>] [--dry-run] [--json]\n\
   restore   [--dir <path>] [--from <s3-uri|latest|latest-snapshot|name>] [--bucket <b>] [--prefix <p>] [--region <r>] [--endpoint-url <u>] [--embed <openrouter|local>] [--no-sync] [--json]\n\
   service   install [--dir <path>] [--bin <path>] [--dream-time <HH:MM>] [--backup-time <HH:MM>] [--backup-sync-interval <6h>] [--with-backup] [--no-enable]\n\
@@ -171,7 +173,7 @@ ENVIRONMENT:\n\
   CORTEX_MD_EMBED_DIMS      Matryoshka dimensions (default: 512 on OpenRouter; 0 for native)\n\
   OPENROUTER_API_KEY        API key used when OpenRouter embeddings or dream LLM are enabled\n\
   CORTEX_MD_LLM_URL         Override chat completions URL for `cortex-md dream`\n\
-  CORTEX_MD_LLM_MODEL       Override LLM model for `cortex-md dream` (default: deepseek/deepseek-v4-flash-latest)\n\
+  CORTEX_MD_LLM_MODEL       Override LLM model for `cortex-md dream` (default: deepseek/deepseek-v4-flash)\n\
   CORTEX_MD_LLM_KEY         Override API key for `cortex-md dream` (falls back to OPENROUTER_API_KEY)\n\
   CORTEX_MD_BACKUP_BUCKET   Override S3 backup bucket\n\
   CORTEX_MD_BACKUP_PREFIX   Override S3 backup prefix (default: cortex-md)\n\
@@ -590,6 +592,8 @@ where
             let mut max_inbox = DEFAULT_MAX_INBOX;
             let mut min_noise_exposes = DEFAULT_MIN_NOISE_EXPOSES;
             let mut unused_experience_days = None;
+            let mut skip_transcripts = false;
+            let mut init_cursors = false;
             let mut json = false;
             let mut i = 0;
             while i < rest.len() {
@@ -609,6 +613,8 @@ where
                         let v = next_value(rest, &mut i, "--unused-experience-days")?;
                         unused_experience_days = Some(parse_u64(&v, "--unused-experience-days")?);
                     }
+                    "--skip-transcripts" => skip_transcripts = true,
+                    "--init-cursors" => init_cursors = true,
                     "--json" => json = true,
                     other => return Err(format!("Unknown argument for dream: {other}")),
                 }
@@ -621,6 +627,8 @@ where
                 max_inbox,
                 min_noise_exposes,
                 unused_experience_days,
+                skip_transcripts,
+                init_cursors,
                 json,
             })
         }
@@ -958,6 +966,8 @@ mod tests {
                 max_inbox: 25,
                 min_noise_exposes: 7,
                 unused_experience_days: Some(45),
+                skip_transcripts: false,
+                init_cursors: false,
                 json: true,
             }
         );

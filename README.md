@@ -150,9 +150,12 @@ cortex-md index --domain global/preferences
 cortex-md hits --category experience --top 20
 cortex-md hits --category experience --unused --top 20
 
-# Run offline memory consolidation (zero HTTP calls when inbox & noise are empty; refines existing experiences in place & protects entity/preference/architecture docs)
-cortex-md dream --dry-run
-cortex-md dream
+# Run offline memory consolidation across inbox/ + Antigravity/Codex/pi transcripts
+# (incremental byte-offset cursors, strict secret redaction, in-place conflict resolution)
+cortex-md dream --init-cursors   # bookmark existing historical transcripts once
+cortex-md dream --dry-run        # preview planned actions without mutating files or cursors
+cortex-md dream                  # consolidate & auto-commit
+cortex-md dream --skip-transcripts
 
 # Inspect rotating JSONL logs and local audit report (P50/P95/P99 latency, SNR/CTR)
 cortex-md logs --tail 30
@@ -213,6 +216,20 @@ Evaluated against [`huggingface/recall-eval`](https://huggingface.co/datasets/hu
 | **3-Set Total (440 Q)** | **291 (66.1%)** / **0.392 macro MRR** | **262 (59.5%)** / **0.520 macro MRR** | **319 (72.5%)** / **42.7% hit@1** / **0.643 macro MRR** | **11.6–13.1 MiB** |
 
 See [benchmarks/recall-eval/README.md](benchmarks/recall-eval/README.md) to reproduce locally.
+
+### `dream-eval` Offline Consolidation Benchmark
+
+Evaluated across 16 multi-source scenarios (Antigravity, Codex, `pi`) on OpenRouter `deepseek/deepseek-v4-flash` (~$0.003 total):
+
+| Dimension | Score | Result |
+| --- | :---: | :---: |
+| Noise Rejection | **100.0%** | 4 / 4 |
+| Fact & Decision Capture (EN + ZH) | **100.0%** | 5 / 5 |
+| Conflict Resolution / In-Place Update | **100.0%** | 3 / 3 |
+| Cross-Session Deduplication | **100.0%** | 2 / 2 |
+| Secret Redaction Safety (Hard Gate) | **100.0%** | 2 / 2 |
+
+See [benchmarks/dream-eval/README.md](benchmarks/dream-eval/README.md) and [benchmarks/reports/2026-12-11-dream-eval-deepseek-v4-flash.md](benchmarks/reports/2026-12-11-dream-eval-deepseek-v4-flash.md).
 
 ## Data Directory Resolution
 

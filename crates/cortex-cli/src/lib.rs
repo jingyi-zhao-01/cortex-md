@@ -7,6 +7,7 @@ pub mod engine;
 pub mod mcp;
 pub mod observability;
 pub mod service;
+pub mod transcripts;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

@@ -222,8 +222,11 @@ impl LocalLogger {
         action: &str,
         dry_run: bool,
         inbox_scanned: usize,
+        transcripts_scanned: usize,
+        redacted_secrets: usize,
         promoted: usize,
         merged: usize,
+        refined: usize,
         dropped: usize,
         archived_noisy: usize,
         duration_ms: f64,
@@ -234,8 +237,11 @@ impl LocalLogger {
             "action": action,
             "dry_run": dry_run,
             "inbox_scanned": inbox_scanned,
+            "transcripts_scanned": transcripts_scanned,
+            "redacted_secrets": redacted_secrets,
             "promoted": promoted,
             "merged": merged,
+            "refined": refined,
             "dropped": dropped,
             "archived_noisy": archived_noisy,
             "duration_ms": round3(duration_ms),
@@ -405,8 +411,17 @@ pub fn format_logs_human(events: &[Value]) -> String {
             }
             "dream" => {
                 let action = ev.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                let transcripts = ev
+                    .get("transcripts_scanned")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let redacted = ev
+                    .get("redacted_secrets")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
                 let promoted = ev.get("promoted").and_then(|v| v.as_u64()).unwrap_or(0);
                 let merged = ev.get("merged").and_then(|v| v.as_u64()).unwrap_or(0);
+                let refined = ev.get("refined").and_then(|v| v.as_u64()).unwrap_or(0);
                 let dropped = ev.get("dropped").and_then(|v| v.as_u64()).unwrap_or(0);
                 let archived = ev
                     .get("archived_noisy")
@@ -417,7 +432,7 @@ pub fn format_logs_human(events: &[Value]) -> String {
                     .and_then(|v| v.as_f64())
                     .unwrap_or(0.0);
                 format!(
-                    "action={action} promoted={promoted} merged={merged} dropped={dropped} archived_noisy={archived} dur={dur:.1}ms"
+                    "action={action} transcripts={transcripts} redacted={redacted} promoted={promoted} merged={merged} refined={refined} dropped={dropped} archived_noisy={archived} dur={dur:.1}ms"
                 )
             }
             "backup" => {

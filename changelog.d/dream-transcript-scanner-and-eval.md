@@ -1,0 +1,8 @@
+### Added
+- **Multi-Source Incremental Transcript Scanning in `cortex-md dream`**: Native JSONL decoders for Antigravity (`transcript.jsonl`), Codex (`rollout-*.jsonl`), and `pi` (`*.jsonl`) sessions configured under `dream.sources` in `config.json`, with incremental byte-offset/mtime cursor persistence (`.index/dream-cursors.json`), `--skip-transcripts`, and `--init-cursors`.
+- **Strict Secret Redaction Guard (`redact_secrets`)**: Defense-in-depth redaction of OpenRouter/OpenAI keys, GitHub PATs, AWS keys, Bearer/Authorization headers, key-value tokens, and PEM private keys before LLM transmission and before atomic Markdown writes, with `redacted_secrets` telemetry.
+- **Automated `dream-eval` Benchmark Suite (`benchmarks/dream-eval/`)**: 16-scenario evaluation harness measuring Noise Rejection, Fact & Decision Capture, Conflict Resolution, Deduplication, and Secret Redaction Safety (100% hard gate) in both zero-cost `--offline-guard-only` CI mode and live OpenRouter mode (16/16 = 100.0% on `deepseek/deepseek-v4-flash`).
+
+### Fixed
+- **Full Existing-Memory Visibility for Conflict Resolution**: `cortex-md dream` now loads existing memories via `get_hit_stats` (`LEFT JOIN`) rather than `get_doc_access_summary` (`INNER JOIN access_log`), ensuring zero-hit `entity`/`preference` docs are always visible for in-place `refine`/`merge` updates, and places newly promoted docs into hierarchical category subdirectories (`preferences/`, `entities/`, `experiences/`, `cases/`).
+- **Default Dream Model ID**: Updated default OpenRouter dream model to verified ID `deepseek/deepseek-v4-flash`.
