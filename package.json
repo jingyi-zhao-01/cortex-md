@@ -1,0 +1,36 @@
+{
+  "name": "cortex-md",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "description": "Zero-dependency local algorithmic multi-agent shared context engine (Markdown + Git + SQLite WAL/FTS5/Vector + RRF/MMR/MCKP/ACT-R + MCP)",
+  "keywords": [
+    "mcp",
+    "context-engine",
+    "ai-agents",
+    "markdown",
+    "sqlite",
+    "fts5",
+    "bm25",
+    "rrf",
+    "mmr",
+    "mckp",
+    "act-r",
+    "memory",
+    "local-first"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jingyi-zhao-01/cortex-md.git"
+  },
+  "homepage": "https://github.com/jingyi-zhao-01/cortex-md#readme",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "cortex-md": "./src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  }
+}
