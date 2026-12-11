@@ -373,6 +373,44 @@ class TestRecallEvalAdapter(unittest.TestCase):
         self.assertEqual(hits_zh[0][0]["session_id"], "s-zh")
         self.assertGreater(chars_zh, 0)
 
+    def test_default_reports_output_helper(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            reports_dir = Path(tmp) / "reports"
+            json_path, md_path = harness.resolve_default_report_paths(
+                reports_dir=reports_dir,
+                label="v0.3.0 Local Eval",
+                date_str="2026-12-11",
+            )
+            self.assertEqual(json_path.name, "2026-12-11-v0.3.0-local-eval.json")
+            self.assertEqual(md_path.name, "2026-12-11-v0.3.0-local-eval.md")
+            self.assertEqual(json_path.parent, reports_dir.resolve())
+
+            sample_report = {
+                "benchmark": "huggingface/recall-eval",
+                "cortex_bin": "/home/secret/path/to/cortex-md",
+                "mode": "mcp",
+                "sets": ["sharegpt-en"],
+                "runs": {},
+            }
+            out_json, out_md = harness.write_report_files(
+                report=sample_report,
+                markdown_sections=["### Sample Summary\n\n| set | found@8 |\n|---|---:|\n| sharegpt-en | 90 |\n"],
+                output=None,
+                reports_dir=reports_dir,
+                label="v0.3.0-smoke",
+                date_str="2026-12-11",
+            )
+            self.assertTrue(out_json.exists())
+            self.assertTrue(out_md.exists())
+            self.assertEqual(out_json.name, "2026-12-11-v0.3.0-smoke.json")
+            self.assertEqual(out_md.name, "2026-12-11-v0.3.0-smoke.md")
+
+            loaded = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(loaded["cortex_bin"], "cortex-md")
+            md_text = out_md.read_text(encoding="utf-8")
+            self.assertIn("2026-12-11-v0.3.0-smoke", md_text)
+            self.assertIn("sharegpt-en", md_text)
+
 
 if __name__ == "__main__":
     unittest.main()

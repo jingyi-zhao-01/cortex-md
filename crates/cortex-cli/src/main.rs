@@ -79,6 +79,7 @@ fn run() -> Result<(), String> {
             domain,
             max_tokens,
             limit,
+            min_score,
             json,
             embed,
         } => {
@@ -89,6 +90,7 @@ fn run() -> Result<(), String> {
                 domain,
                 max_tokens,
                 limit,
+                min_score,
                 ..Default::default()
             })?;
             if json {

@@ -59,6 +59,12 @@ fn tool_definitions() -> Value {
                         "minimum": 0.0,
                         "maximum": 1.0
                     },
+                    "min_score": {
+                        "type": "number",
+                        "description": "Optional minimum raw relevance threshold in [0.0, 1.0] (0.0 disables filtering; overrides config.json recall.min_score).",
+                        "minimum": 0.0,
+                        "maximum": 1.0
+                    },
                     "record_exposure": {
                         "type": "boolean",
                         "description": "Whether to record exposure for utility tracking (default: true)."

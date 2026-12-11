@@ -61,6 +61,7 @@ pub struct RecallLogEvent<'a> {
     pub algo_ms: f64,
     pub total_ms: f64,
     pub hits: usize,
+    pub filtered_low_score: usize,
     pub used_tokens: usize,
     pub max_tokens: usize,
     pub tier_counts: &'a BTreeMap<String, usize>,
@@ -157,6 +158,7 @@ impl LocalLogger {
             "algo_ms": round3(ev.algo_ms),
             "total_ms": round3(ev.total_ms),
             "hits": ev.hits,
+            "filtered_low_score": ev.filtered_low_score,
             "used_tokens": ev.used_tokens,
             "max_tokens": ev.max_tokens,
             "tier_counts": ev.tier_counts,
@@ -331,13 +333,23 @@ pub fn format_logs_human(events: &[Value]) -> String {
             "recall" => {
                 let total = ev.get("total_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let hits = ev.get("hits").and_then(|v| v.as_u64()).unwrap_or(0);
+                let filtered = ev
+                    .get("filtered_low_score")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
                 let used = ev.get("used_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                 let max = ev.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                 let q = ev
                     .get("query_preview")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                format!("total={total:.3}ms hits={hits} tokens={used}/{max} q={q:?}")
+                if filtered > 0 {
+                    format!(
+                        "total={total:.3}ms hits={hits} filtered_low_score={filtered} tokens={used}/{max} q={q:?}"
+                    )
+                } else {
+                    format!("total={total:.3}ms hits={hits} tokens={used}/{max} q={q:?}")
+                }
             }
             "read" => {
                 let id = ev.get("id").and_then(|v| v.as_str()).unwrap_or("");

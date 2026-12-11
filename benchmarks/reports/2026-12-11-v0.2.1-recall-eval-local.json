@@ -1,0 +1,425 @@
+{
+  "benchmark": "huggingface/recall-eval",
+  "cortex_bin": "cortex-md",
+  "mode": "mcp",
+  "chunk_strategy": "exchange",
+  "chunk_max_messages": 6,
+  "chunk_max_chars": 6000,
+  "sets": [
+    "funes-memory",
+    "sharegpt-en",
+    "sharegpt-zh",
+    "swe-chat-zh",
+    "swe-chat-pt",
+    "thomasmustier-pi-sessions"
+  ],
+  "limit_questions": null,
+  "runs": {
+    "1600": {
+      "max_tokens": 1600,
+      "per_set": {
+        "funes-memory": {
+          "questions": 240,
+          "hit@1": 24,
+          "hit@5": 64,
+          "found@8": 84,
+          "found@8_rate": 0.35,
+          "mrr": 0.1667,
+          "empty_hits": 0,
+          "reply_chars_p50": 6725.5,
+          "reply_tokens_p50": 1394.0,
+          "latency_ms": {
+            "p50": 48.84,
+            "p95": 68.67,
+            "p99": 77.65,
+            "mean": 50.72
+          },
+          "by_kind": {
+            "decision": {
+              "questions": 77,
+              "hit@1": 10,
+              "hit@5": 23,
+              "found@8": 30,
+              "found@8_rate": 0.3896,
+              "mrr": 0.1937
+            },
+            "investigation": {
+              "questions": 85,
+              "hit@1": 13,
+              "hit@5": 23,
+              "found@8": 30,
+              "found@8_rate": 0.3529,
+              "mrr": 0.2037
+            },
+            "verdict": {
+              "questions": 78,
+              "hit@1": 1,
+              "hit@5": 18,
+              "found@8": 24,
+              "found@8_rate": 0.3077,
+              "mrr": 0.0996
+            }
+          },
+          "corpus": {
+            "sessions": 139,
+            "messages": 38703,
+            "docs": 10209
+          },
+          "convert_seconds": 1.652,
+          "sync_seconds": 3.969,
+          "peak_rss_mib": 11.33
+        },
+        "sharegpt-en": {
+          "questions": 100,
+          "hit@1": 65,
+          "hit@5": 88,
+          "found@8": 90,
+          "found@8_rate": 0.9,
+          "mrr": 0.7364,
+          "empty_hits": 0,
+          "reply_chars_p50": 7034.0,
+          "reply_tokens_p50": 1491.5,
+          "latency_ms": {
+            "p50": 15.76,
+            "p95": 19.91,
+            "p99": 23.03,
+            "mean": 16.03
+          },
+          "by_kind": {
+            "correction": {
+              "questions": 23,
+              "hit@1": 13,
+              "hit@5": 22,
+              "found@8": 22,
+              "found@8_rate": 0.9565,
+              "mrr": 0.6971
+            },
+            "follow-up": {
+              "questions": 47,
+              "hit@1": 24,
+              "hit@5": 38,
+              "found@8": 39,
+              "found@8_rate": 0.8298,
+              "mrr": 0.6273
+            },
+            "opening": {
+              "questions": 30,
+              "hit@1": 28,
+              "hit@5": 28,
+              "found@8": 29,
+              "found@8_rate": 0.9667,
+              "mrr": 0.9375
+            }
+          },
+          "corpus": {
+            "sessions": 2000,
+            "messages": 6738,
+            "docs": 3374
+          },
+          "convert_seconds": 0.325,
+          "sync_seconds": 0.675,
+          "peak_rss_mib": 10.03
+        },
+        "sharegpt-zh": {
+          "questions": 100,
+          "hit@1": 54,
+          "hit@5": 82,
+          "found@8": 88,
+          "found@8_rate": 0.88,
+          "mrr": 0.6584,
+          "empty_hits": 0,
+          "reply_chars_p50": 4032.5,
+          "reply_tokens_p50": 1499.5,
+          "latency_ms": {
+            "p50": 10.74,
+            "p95": 12.92,
+            "p99": 13.89,
+            "mean": 10.92
+          },
+          "by_kind": {
+            "correction": {
+              "questions": 23,
+              "hit@1": 7,
+              "hit@5": 17,
+              "found@8": 20,
+              "found@8_rate": 0.8696,
+              "mrr": 0.4779
+            },
+            "follow-up": {
+              "questions": 47,
+              "hit@1": 21,
+              "hit@5": 37,
+              "found@8": 39,
+              "found@8_rate": 0.8298,
+              "mrr": 0.6023
+            },
+            "opening": {
+              "questions": 30,
+              "hit@1": 26,
+              "hit@5": 28,
+              "found@8": 29,
+              "found@8_rate": 0.9667,
+              "mrr": 0.8848
+            }
+          },
+          "corpus": {
+            "sessions": 2000,
+            "messages": 6738,
+            "docs": 3371
+          },
+          "convert_seconds": 0.282,
+          "sync_seconds": 0.704,
+          "peak_rss_mib": 9.96
+        },
+        "swe-chat-zh": {
+          "questions": 100,
+          "hit@1": 12,
+          "hit@5": 30,
+          "found@8": 42,
+          "found@8_rate": 0.42,
+          "mrr": 0.2047,
+          "empty_hits": 0,
+          "reply_chars_p50": 5049.0,
+          "reply_tokens_p50": 1458.5,
+          "latency_ms": {
+            "p50": 71.98,
+            "p95": 101.45,
+            "p99": 117.11,
+            "mean": 77.52
+          },
+          "by_kind": {
+            "decision": {
+              "questions": 39,
+              "hit@1": 4,
+              "hit@5": 13,
+              "found@8": 17,
+              "found@8_rate": 0.4359,
+              "mrr": 0.1984
+            },
+            "investigation": {
+              "questions": 40,
+              "hit@1": 6,
+              "hit@5": 14,
+              "found@8": 20,
+              "found@8_rate": 0.5,
+              "mrr": 0.2493
+            },
+            "verdict": {
+              "questions": 21,
+              "hit@1": 2,
+              "hit@5": 3,
+              "found@8": 5,
+              "found@8_rate": 0.2381,
+              "mrr": 0.1318
+            }
+          },
+          "corpus": {
+            "sessions": 635,
+            "messages": 104646,
+            "docs": 27000
+          },
+          "convert_seconds": 3.189,
+          "sync_seconds": 11.171,
+          "peak_rss_mib": 12.43
+        },
+        "swe-chat-pt": {
+          "questions": 36,
+          "hit@1": 11,
+          "hit@5": 13,
+          "found@8": 17,
+          "found@8_rate": 0.4722,
+          "mrr": 0.3396,
+          "empty_hits": 0,
+          "reply_chars_p50": 6940.5,
+          "reply_tokens_p50": 1453.5,
+          "latency_ms": {
+            "p50": 51.33,
+            "p95": 63.83,
+            "p99": 73.48,
+            "mean": 50.13
+          },
+          "by_kind": {
+            "decision": {
+              "questions": 18,
+              "hit@1": 8,
+              "hit@5": 9,
+              "found@8": 11,
+              "found@8_rate": 0.6111,
+              "mrr": 0.4815
+            },
+            "investigation": {
+              "questions": 16,
+              "hit@1": 3,
+              "hit@5": 4,
+              "found@8": 6,
+              "found@8_rate": 0.375,
+              "mrr": 0.2225
+            },
+            "verdict": {
+              "questions": 2,
+              "hit@1": 0,
+              "hit@5": 0,
+              "found@8": 0,
+              "found@8_rate": 0.0,
+              "mrr": 0.0
+            }
+          },
+          "corpus": {
+            "sessions": 153,
+            "messages": 39414,
+            "docs": 10192
+          },
+          "convert_seconds": 1.262,
+          "sync_seconds": 4.072,
+          "peak_rss_mib": 11.05
+        },
+        "thomasmustier-pi-sessions": {
+          "questions": 100,
+          "hit@1": 9,
+          "hit@5": 33,
+          "found@8": 41,
+          "found@8_rate": 0.41,
+          "mrr": 0.1855,
+          "empty_hits": 0,
+          "reply_chars_p50": 6934.5,
+          "reply_tokens_p50": 1371.0,
+          "latency_ms": {
+            "p50": 236.71,
+            "p95": 301.56,
+            "p99": 310.94,
+            "mean": 239.83
+          },
+          "by_kind": {
+            "decision": {
+              "questions": 21,
+              "hit@1": 2,
+              "hit@5": 10,
+              "found@8": 12,
+              "found@8_rate": 0.5714,
+              "mrr": 0.2214
+            },
+            "investigation": {
+              "questions": 73,
+              "hit@1": 5,
+              "hit@5": 20,
+              "found@8": 26,
+              "found@8_rate": 0.3562,
+              "mrr": 0.1562
+            },
+            "verdict": {
+              "questions": 6,
+              "hit@1": 2,
+              "hit@5": 3,
+              "found@8": 3,
+              "found@8_rate": 0.5,
+              "mrr": 0.4167
+            }
+          },
+          "corpus": {
+            "sessions": 715,
+            "messages": 161068,
+            "docs": 50591
+          },
+          "convert_seconds": 6.417,
+          "sync_seconds": 22.917,
+          "peak_rss_mib": 15.55
+        }
+      },
+      "summary": {
+        "overall": {
+          "sets": 6,
+          "questions": 676,
+          "hit@1": 175,
+          "hit@5": 310,
+          "found@8": 362,
+          "found@8_rate": 0.5355,
+          "macro_mrr": 0.3819,
+          "micro_mrr": 0.3413
+        },
+        "by_language": {
+          "en": {
+            "sets": 3,
+            "questions": 440,
+            "hit@1": 98,
+            "hit@5": 185,
+            "found@8": 215,
+            "found@8_rate": 0.4886,
+            "macro_mrr": 0.3629,
+            "micro_mrr": 0.3004
+          },
+          "pt": {
+            "sets": 1,
+            "questions": 36,
+            "hit@1": 11,
+            "hit@5": 13,
+            "found@8": 17,
+            "found@8_rate": 0.4722,
+            "macro_mrr": 0.3396,
+            "micro_mrr": 0.3396
+          },
+          "zh": {
+            "sets": 2,
+            "questions": 200,
+            "hit@1": 66,
+            "hit@5": 112,
+            "found@8": 130,
+            "found@8_rate": 0.65,
+            "macro_mrr": 0.4315,
+            "micro_mrr": 0.4315
+          }
+        }
+      }
+    }
+  },
+  "ablation_bm25": {},
+  "published_bm25_baseline": {
+    "funes-memory": {
+      "questions": 240,
+      "hit@1": 42,
+      "hit@5": 89,
+      "found@8": 112,
+      "mrr": 0.261,
+      "reply_chars_p50": 16300
+    },
+    "sharegpt-en": {
+      "questions": 100,
+      "hit@1": 23,
+      "hit@5": 90,
+      "found@8": 94,
+      "mrr": 0.513,
+      "reply_chars_p50": 7900
+    },
+    "sharegpt-zh": {
+      "questions": 100,
+      "hit@1": 13,
+      "hit@5": 79,
+      "found@8": 85,
+      "mrr": 0.403,
+      "reply_chars_p50": 3700
+    },
+    "swe-chat-zh": {
+      "questions": 100,
+      "hit@1": 11,
+      "hit@5": 52,
+      "found@8": 67,
+      "mrr": 0.299,
+      "reply_chars_p50": 4300
+    },
+    "swe-chat-pt": {
+      "questions": 36,
+      "hit@1": 10,
+      "hit@5": 23,
+      "found@8": 28,
+      "mrr": 0.444,
+      "reply_chars_p50": 20900
+    },
+    "thomasmustier-pi-sessions": {
+      "questions": 100,
+      "hit@1": 27,
+      "hit@5": 51,
+      "found@8": 58,
+      "mrr": 0.369,
+      "reply_chars_p50": 17300
+    }
+  }
+}

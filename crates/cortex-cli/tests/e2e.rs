@@ -697,3 +697,109 @@ Full L2 implementation specification for note #{i:03} ({tag} / {domain}):\n\
     );
     println!("==================================================================");
 }
+
+#[test]
+fn e2e_min_score_relevance_gate_and_config_override() {
+    let tmp = TempDir::new("min-score-gate");
+    let backend = EngineBackend::open_with_options(&tmp.path, "test", Some("local")).unwrap();
+    backend.init().unwrap();
+
+    backend
+        .write(WriteParams {
+            domain: "maintainance".into(),
+            category: "experience".into(),
+            title: "Arch Linux AUR yay pacman".into(),
+            l0: "Use yay and pacman for Arch Linux AUR package management.".into(),
+            overview: "Run pacman -Syu for system updates and yay -S for AUR packages.".into(),
+            details: "Arch Linux package management notes with pacman and yay.".into(),
+            tags: vec!["arch".into(), "aur".into(), "pacman".into(), "yay".into()],
+            direct: true,
+            author: "tester".into(),
+        })
+        .unwrap();
+
+    backend
+        .write(WriteParams {
+            domain: "maintainance".into(),
+            category: "experience".into(),
+            title: "PostgreSQL vacuum tuning".into(),
+            l0: "Tune autovacuum_naptime and work_mem for high-write PostgreSQL tables.".into(),
+            overview: "Adjust cost limits to avoid transaction ID wraparound.".into(),
+            details: "Detailed PostgreSQL vacuum tuning notes.".into(),
+            tags: vec!["postgres".into(), "database".into()],
+            direct: true,
+            author: "tester".into(),
+        })
+        .unwrap();
+
+    // Unrelated query with min_score = 0.5 -> 0 items returned, filtered_low_score > 0
+    let unrelated = backend
+        .recall(RecallParams {
+            query: "xylophone quantum banana".into(),
+            domain: Some("maintainance".into()),
+            min_score: Some(0.5),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        unrelated.items.is_empty(),
+        "Expected 0 items for unrelated query under min_score=0.5, got {:?}",
+        unrelated.items
+    );
+    assert!(
+        unrelated.stats["filtered_low_score"].as_u64().unwrap_or(0) >= 1,
+        "Expected filtered_low_score >= 1 in stats: {:?}",
+        unrelated.stats
+    );
+
+    // Relevant query with min_score = 0.35 -> returns matching AUR doc only
+    let relevant = backend
+        .recall(RecallParams {
+            query: "Arch Linux AUR yay pacman".into(),
+            domain: Some("maintainance".into()),
+            min_score: Some(0.35),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(relevant.items.len(), 1);
+    assert_eq!(relevant.items[0].title, "Arch Linux AUR yay pacman");
+    assert!(relevant.items[0].raw_bm25_score > 0.0 || relevant.items[0].raw_vector_score >= 0.35);
+
+    // Verify config.json `recall.min_score` applies by default and explicit param overrides it
+    fs::write(
+        tmp.path.join("config.json"),
+        r#"{"recall":{"min_score":0.5}}"#,
+    )
+    .unwrap();
+
+    let from_cfg = backend
+        .recall(RecallParams {
+            query: "xylophone quantum banana".into(),
+            domain: Some("maintainance".into()),
+            min_score: None,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(from_cfg.items.is_empty());
+    assert_eq!(from_cfg.stats["min_score"].as_f64(), Some(0.5));
+
+    // Explicit min_score: Some(0.0) overrides config.json
+    let overridden = backend
+        .recall(RecallParams {
+            query: "xylophone quantum banana".into(),
+            domain: Some("maintainance".into()),
+            min_score: Some(0.0),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(overridden.stats["min_score"].as_f64(), Some(0.0));
+    assert_eq!(overridden.stats["filtered_low_score"].as_u64(), Some(0));
+
+    // Verify events.jsonl records filtered_low_score
+    let events = cortex_cli::observability::read_logs(&tmp.path, 10, Some("recall")).unwrap();
+    assert!(events.iter().any(|e| e
+        .get("filtered_low_score")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        >= 1));
+}

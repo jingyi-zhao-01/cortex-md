@@ -30,12 +30,14 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
 K = 8
 HF_DATASET_REPO = "huggingface/recall-eval"
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "cortex-md" / "recall-eval"
+DEFAULT_REPORTS_DIR = Path(__file__).resolve().parent.parent / "reports"
 
 # Canonical dataset sets in huggingface/recall-eval
 ALL_SETS: dict[str, dict[str, Any]] = {
@@ -992,18 +994,20 @@ def aggregate_metrics(per_set: dict[str, dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def print_markdown_report(
+def render_markdown_report(
     max_tokens: int,
     per_set: dict[str, dict[str, Any]],
     summary: dict[str, Any],
     ablation_bm25: dict[str, dict[str, Any]] | None = None,
-) -> None:
-    print(f"\n### cortex-md on huggingface/recall-eval (max_tokens={max_tokens})\n")
-    print(
+) -> str:
+    lines: list[str] = []
+    lines.append(f"### cortex-md on huggingface/recall-eval (max_tokens={max_tokens})")
+    lines.append("")
+    lines.append(
         "| set | lang | Q | hit@1 | hit@5 | found@8 | MRR | reply p50 (chars/tok) | "
         "sync (s) | P50/P95/P99 (ms) | VmRSS (MiB) | ref BM25 found@8 / MRR |"
     )
-    print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for name, m in per_set.items():
         lang = ALL_SETS[name]["language"]
         lat = m.get("latency_ms") or {}
@@ -1014,7 +1018,7 @@ def print_markdown_report(
         tok_p50 = m.get("reply_tokens_p50", 0)
         ref = PUBLISHED_BM25_BASELINE.get(name, {})
         ref_str = f"{ref.get('found@8', '-')}/{ref.get('mrr', '-')}"
-        print(
+        lines.append(
             f"| {name} | {lang} | {m['questions']} | {m['hit@1']} | {m['hit@5']} | "
             f"{m['found@8']} ({m['found@8_rate']*100:.1f}%) | {m['mrr']:.3f} | "
             f"{m['reply_chars_p50']:,.0f} / {tok_p50:,.0f} | {sync_s:.2f} | {lat_str} | "
@@ -1023,32 +1027,114 @@ def print_markdown_report(
 
     ov = summary.get("overall")
     if ov:
-        print(
-            f"\n**Overall**: {ov['found@8']}/{ov['questions']} found@8 "
+        lines.append("")
+        lines.append(
+            f"**Overall**: {ov['found@8']}/{ov['questions']} found@8 "
             f"({ov['found@8_rate']*100:.1f}%), hit@1={ov['hit@1']}, hit@5={ov['hit@5']}, "
             f"macro MRR={ov['macro_mrr']:.3f}, micro MRR={ov['micro_mrr']:.3f}"
         )
     by_lang = summary.get("by_language") or {}
     if by_lang:
-        print("\n**By language**:")
+        lines.append("")
+        lines.append("**By language**:")
         for lang, lm in by_lang.items():
-            print(
+            lines.append(
                 f"- `{lang}`: {lm['found@8']}/{lm['questions']} found@8 "
                 f"({lm['found@8_rate']*100:.1f}%), hit@1={lm['hit@1']}, hit@5={lm['hit@5']}, "
                 f"macro MRR={lm['macro_mrr']:.3f}"
             )
 
     if ablation_bm25:
-        print("\n#### Ablation: Local FTS5 BM25-only (recall-eval baseline.py parity)\n")
-        print("| set | Q | hit@1 | hit@5 | found@8 | MRR | reply p50 chars | P50/P95 (ms) |")
-        print("|---|---:|---:|---:|---:|---:|---:|---:|")
+        lines.append("")
+        lines.append("#### Ablation: Local FTS5 BM25-only (recall-eval baseline.py parity)")
+        lines.append("")
+        lines.append("| set | Q | hit@1 | hit@5 | found@8 | MRR | reply p50 chars | P50/P95 (ms) |")
+        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
         for name, bm in ablation_bm25.items():
             lat = bm.get("latency_ms") or {}
-            print(
+            lines.append(
                 f"| {name} | {bm['questions']} | {bm['hit@1']} | {bm['hit@5']} | "
                 f"{bm['found@8']} ({bm['found@8_rate']*100:.1f}%) | {bm['mrr']:.3f} | "
                 f"{bm['reply_chars_p50']:,.0f} | {lat.get('p50', 0):.2f}/{lat.get('p95', 0):.2f} |"
             )
+
+    return "\n".join(lines) + "\n"
+
+
+def print_markdown_report(
+    max_tokens: int,
+    per_set: dict[str, dict[str, Any]],
+    summary: dict[str, Any],
+    ablation_bm25: dict[str, dict[str, Any]] | None = None,
+) -> str:
+    md = render_markdown_report(
+        max_tokens=max_tokens,
+        per_set=per_set,
+        summary=summary,
+        ablation_bm25=ablation_bm25,
+    )
+    print("\n" + md, end="")
+    return md
+
+
+def _slugify_label(raw: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", raw.strip().lower()).strip("-.")
+    return slug or "recall-eval"
+
+
+def resolve_default_report_paths(
+    reports_dir: Path | None = None,
+    label: str | None = None,
+    date_str: str | None = None,
+) -> tuple[Path, Path]:
+    """Return default `(json_path, md_path)` under `benchmarks/reports/<YYYY-MM-DD>-<label>.*`."""
+    base_dir = (reports_dir or DEFAULT_REPORTS_DIR).expanduser().resolve()
+    day = date_str or date.today().isoformat()
+    slug = _slugify_label(label or "recall-eval")
+    stem = f"{day}-{slug}"
+    return base_dir / f"{stem}.json", base_dir / f"{stem}.md"
+
+
+def write_report_files(
+    report: dict[str, Any],
+    markdown_sections: list[str],
+    output: Path | None = None,
+    reports_dir: Path | None = None,
+    label: str | None = None,
+    date_str: str | None = None,
+) -> tuple[Path, Path]:
+    """Save JSON report and companion Markdown summary.
+
+    When `output` is omitted, writes timestamped files into `benchmarks/reports/`
+    and scrubs `cortex_bin` to `"cortex-md"` to avoid leaking local filesystem paths.
+    """
+    if output is not None:
+        json_path = output.expanduser().resolve()
+        md_path = (
+            json_path.with_suffix(".md")
+            if json_path.suffix.lower() == ".json"
+            else json_path.parent / f"{json_path.name}.md"
+        )
+    else:
+        json_path, md_path = resolve_default_report_paths(
+            reports_dir=reports_dir,
+            label=label,
+            date_str=date_str,
+        )
+
+    sanitized = dict(report)
+    sanitized["cortex_bin"] = "cortex-md"
+
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    json_path.write_text(
+        json.dumps(sanitized, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    md_header = f"# recall-eval Report ({json_path.stem})\n\n"
+    md_body = "\n".join(s.strip() for s in markdown_sections if s.strip())
+    md_path.write_text(md_header + md_body + "\n", encoding="utf-8")
+    return json_path, md_path
 
 
 def parse_max_tokens_list(raw: str) -> list[int]:
@@ -1140,7 +1226,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--output",
         type=Path,
         default=None,
-        help="Optional JSON report output path",
+        help="Optional JSON report output path (default: benchmarks/reports/<YYYY-MM-DD>-<label>.json + .md)",
+    )
+    ap.add_argument(
+        "--label",
+        default=None,
+        help="Optional label for default report filenames in benchmarks/reports/ (default: recall-eval)",
     )
     return ap
 
@@ -1245,6 +1336,7 @@ def main(argv: list[str] | None = None) -> int:
                 bm_metrics["index_seconds"] = round(bm_index_s, 3)
                 report["ablation_bm25"][set_name] = bm_metrics
 
+        markdown_sections: list[str] = []
         for max_tokens in max_tokens_sweep:
             per_set_results: dict[str, dict[str, Any]] = {}
             for set_name in set_names:
@@ -1297,18 +1389,22 @@ def main(argv: list[str] | None = None) -> int:
                 "per_set": per_set_results,
                 "summary": agg,
             }
-            print_markdown_report(
+            md_section = print_markdown_report(
                 max_tokens=max_tokens,
                 per_set=per_set_results,
                 summary=agg,
                 ablation_bm25=report["ablation_bm25"] if args.ablation else None,
             )
+            markdown_sections.append(md_section)
 
-        if args.output:
-            out_path = args.output.expanduser().resolve()
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
-            log(f"Wrote JSON report to {out_path}")
+        json_path, md_path = write_report_files(
+            report=report,
+            markdown_sections=markdown_sections,
+            output=args.output,
+            label=args.label or f"recall-eval-{args.mode}",
+        )
+        log(f"Wrote JSON report to {json_path}")
+        log(f"Wrote Markdown summary to {md_path}")
     finally:
         if not args.keep_work_dir and work_root.exists():
             shutil.rmtree(work_root, ignore_errors=True)

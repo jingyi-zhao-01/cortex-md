@@ -55,6 +55,8 @@ pub struct RecallParams {
     pub limit: usize,
     #[serde(default = "default_lambda")]
     pub lambda: f64,
+    #[serde(default)]
+    pub min_score: Option<f64>,
     #[serde(default = "default_record_exposure")]
     pub record_exposure: bool,
 }
@@ -71,6 +73,7 @@ impl Default for RecallParams {
             max_tokens: default_max_tokens(),
             limit: default_limit(),
             lambda: default_lambda(),
+            min_score: None,
             record_exposure: default_record_exposure(),
         }
     }
@@ -88,6 +91,10 @@ pub struct RecallItem {
     pub tokens: usize,
     pub utility: f64,
     pub final_score: f64,
+    #[serde(default)]
+    pub raw_bm25_score: f64,
+    #[serde(default)]
+    pub raw_vector_score: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -326,7 +333,9 @@ impl ContextBackend for MockBackend {
             params.max_tokens
         };
 
-        let mut scored: Vec<(usize, f64, f64)> = Vec::new();
+        let min_score = params.min_score.unwrap_or(0.0).max(0.0);
+        let mut filtered_low_score = 0usize;
+        let mut scored: Vec<(usize, f64, f64, f64)> = Vec::new();
         for (idx, entry) in state.entries.iter().enumerate() {
             if let Some(ref dom) = resolved_domain {
                 if entry.domain != *dom && entry.domain != "global" {
@@ -353,6 +362,10 @@ impl ContextBackend for MockBackend {
             if !query_tokens.is_empty() && overlap == 0.0 {
                 continue;
             }
+            if min_score > 0.0 && !query_tokens.is_empty() && overlap < min_score {
+                filtered_low_score += 1;
+                continue;
+            }
 
             let domain_boost = match resolved_domain.as_deref() {
                 Some(d) if entry.domain == d => 0.15,
@@ -363,7 +376,7 @@ impl ContextBackend for MockBackend {
                 + utility * (1.0 - params.lambda.clamp(0.0, 1.0))
                 + domain_boost;
 
-            scored.push((idx, utility, final_score));
+            scored.push((idx, utility, final_score, overlap));
         }
 
         scored.sort_by(|a, b| b.2.total_cmp(&a.2));
@@ -372,7 +385,7 @@ impl ContextBackend for MockBackend {
         let mut items = Vec::new();
         let mut used_tokens = 0usize;
 
-        for (idx, utility, final_score) in scored {
+        for (idx, utility, final_score, overlap) in scored {
             let entry = &mut state.entries[idx];
             let l2 = entry.l2_text();
             let l1 = entry.l1_text();
@@ -413,6 +426,8 @@ impl ContextBackend for MockBackend {
                 tokens,
                 utility,
                 final_score,
+                raw_bm25_score: overlap,
+                raw_vector_score: 0.0,
             });
         }
 
@@ -423,6 +438,8 @@ impl ContextBackend for MockBackend {
             "returned": items.len(),
             "used_tokens": used_tokens,
             "max_tokens": max_tokens,
+            "min_score": min_score,
+            "filtered_low_score": filtered_low_score,
             "backend": "mock"
         });
 

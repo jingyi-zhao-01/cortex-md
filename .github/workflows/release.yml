@@ -12,6 +12,7 @@ jobs:
   tag-and-release:
     name: Semantic Tag & GitHub Release
     runs-on: ubuntu-latest
+    if: "!startsWith(github.event.head_commit.message, 'chore(release):') && !contains(github.event.head_commit.message, '[skip ci]')"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -27,9 +28,25 @@ jobs:
           tag_prefix: v
           release_branches: main
 
+      - name: Update CHANGELOG.md and generate release notes
+        if: steps.tag.outputs.new_tag != ''
+        env:
+          NEW_TAG: ${{ steps.tag.outputs.new_tag }}
+        run: |
+          python3 scripts/update-changelog.py \
+            --version "$NEW_TAG" \
+            --release-notes-out /tmp/release-notes.md
+          if ! git diff --quiet CHANGELOG.md changelog.d; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add CHANGELOG.md changelog.d
+            git commit -m "chore(release): update CHANGELOG.md for ${NEW_TAG} [skip ci]"
+            git push origin HEAD:main
+          fi
+
       - name: Create GitHub Release
         if: steps.tag.outputs.new_tag != ''
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tag.outputs.new_tag }}
-          generate_release_notes: true
+          body_path: /tmp/release-notes.md

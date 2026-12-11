@@ -5,7 +5,7 @@ pub mod mmr;
 pub mod rrf;
 pub mod tokens;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -104,6 +104,7 @@ pub struct AssembleRequest<'a> {
     pub bm25_weight: f64,
     pub vector_weight: f64,
     pub category_ceilings: HashMap<String, Tier>,
+    pub min_score: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,6 +119,10 @@ pub struct AssembledItem {
     pub tokens: usize,
     pub utility: f64,
     pub rrf_score: f64,
+    #[serde(default)]
+    pub raw_bm25_score: f64,
+    #[serde(default)]
+    pub raw_vector_score: f64,
     pub domain_prior: f64,
     pub activation: f64,
     pub final_score: f64,
@@ -128,25 +133,78 @@ pub struct AssembledItem {
 pub struct AssembleOutput {
     pub items: Vec<AssembledItem>,
     pub stats: MckpStats,
+    #[serde(default)]
+    pub filtered_below_min_score: usize,
 }
 
 struct ScoredMeta<'a> {
     doc: &'a CandidateDoc,
     rrf_score: f64,
+    raw_bm25_score: f64,
+    raw_vector_score: f64,
     domain_prior: f64,
     activation: f64,
     final_score: f64,
 }
 
 /// Unified ranking & tiered context assembly pipeline:
+/// 0. Optional raw-score relevance gate (`min_score > 0.0`).
 /// 1. Reciprocal Rank Fusion (BM25 + Vector).
 /// 2. Domain prior weighting + ACT-R activation multiplier.
 /// 3. Maximal Marginal Relevance (MMR) diversity selection.
 /// 4. Multiple-Choice Knapsack Problem (MCKP) tier budget optimization.
 pub fn rank_and_assemble(req: &AssembleRequest<'_>) -> AssembleOutput {
+    let mut raw_bm25_by_id: HashMap<&str, f64> = HashMap::with_capacity(req.bm25_hits.len());
+    for hit in req.bm25_hits {
+        raw_bm25_by_id.entry(hit.id.as_str()).or_insert(hit.score);
+    }
+    let mut raw_vector_by_id: HashMap<&str, f64> = HashMap::with_capacity(req.vector_hits.len());
+    for hit in req.vector_hits {
+        raw_vector_by_id.entry(hit.id.as_str()).or_insert(hit.score);
+    }
+
+    let mut filtered_below_min_score = 0usize;
+    let (bm25_filtered, vector_filtered): (Vec<RankedHit>, Vec<RankedHit>) = if req.min_score > 0.0
+    {
+        let has_vector_hits = !req.vector_hits.is_empty();
+        let mut all_ids: HashSet<&str> =
+            HashSet::with_capacity(raw_bm25_by_id.len() + raw_vector_by_id.len());
+        all_ids.extend(raw_bm25_by_id.keys().copied());
+        all_ids.extend(raw_vector_by_id.keys().copied());
+
+        let mut allowed_ids: HashSet<&str> = HashSet::with_capacity(all_ids.len());
+        let bm25_vec_floor = req.min_score * 0.7;
+        for id in all_ids {
+            let raw_vec = raw_vector_by_id.get(id).copied().unwrap_or(0.0);
+            let raw_bm25 = raw_bm25_by_id.get(id).copied().unwrap_or(0.0);
+            let passes = raw_vec >= req.min_score
+                || (raw_bm25 > 0.0 && (raw_vec >= bm25_vec_floor || !has_vector_hits));
+            if passes {
+                allowed_ids.insert(id);
+            } else {
+                filtered_below_min_score += 1;
+            }
+        }
+
+        (
+            req.bm25_hits
+                .iter()
+                .filter(|h| allowed_ids.contains(h.id.as_str()))
+                .cloned()
+                .collect(),
+            req.vector_hits
+                .iter()
+                .filter(|h| allowed_ids.contains(h.id.as_str()))
+                .cloned()
+                .collect(),
+        )
+    } else {
+        (req.bm25_hits.to_vec(), req.vector_hits.to_vec())
+    };
+
     let mut ranked_lists: HashMap<String, Vec<RankedHit>> = HashMap::with_capacity(2);
-    ranked_lists.insert("bm25".to_string(), req.bm25_hits.to_vec());
-    ranked_lists.insert("vector".to_string(), req.vector_hits.to_vec());
+    ranked_lists.insert("bm25".to_string(), bm25_filtered);
+    ranked_lists.insert("vector".to_string(), vector_filtered);
 
     let mut weights: HashMap<String, f64> = HashMap::with_capacity(2);
     weights.insert("bm25".to_string(), req.bm25_weight);
@@ -164,6 +222,7 @@ pub fn rank_and_assemble(req: &AssembleRequest<'_>) -> AssembleOutput {
                 skipped_count: 0,
                 solver: "dp".to_string(),
             },
+            filtered_below_min_score,
         };
     }
 
@@ -210,6 +269,11 @@ pub fn rank_and_assemble(req: &AssembleRequest<'_>) -> AssembleOutput {
             ScoredMeta {
                 doc,
                 rrf_score: entry.rrf_score,
+                raw_bm25_score: raw_bm25_by_id.get(doc.id.as_str()).copied().unwrap_or(0.0),
+                raw_vector_score: raw_vector_by_id
+                    .get(doc.id.as_str())
+                    .copied()
+                    .unwrap_or(0.0),
                 domain_prior: dp.prior,
                 activation: act.multiplier,
                 final_score,
@@ -229,6 +293,7 @@ pub fn rank_and_assemble(req: &AssembleRequest<'_>) -> AssembleOutput {
                 skipped_count: 0,
                 solver: "dp".to_string(),
             },
+            filtered_below_min_score,
         };
     }
 
@@ -300,6 +365,8 @@ pub fn rank_and_assemble(req: &AssembleRequest<'_>) -> AssembleOutput {
                 tokens: sel.tokens,
                 utility: sel.utility,
                 rrf_score: meta.rrf_score,
+                raw_bm25_score: meta.raw_bm25_score,
+                raw_vector_score: meta.raw_vector_score,
                 domain_prior: meta.domain_prior,
                 activation: meta.activation,
                 final_score: meta.final_score,
@@ -311,6 +378,7 @@ pub fn rank_and_assemble(req: &AssembleRequest<'_>) -> AssembleOutput {
     AssembleOutput {
         items,
         stats: mckp_result.stats,
+        filtered_below_min_score,
     }
 }
 
@@ -431,6 +499,7 @@ mod tests {
             bm25_weight: 1.0,
             vector_weight: 1.0,
             category_ceilings: ceilings,
+            min_score: 0.0,
         };
 
         // Warmup
@@ -464,5 +533,124 @@ mod tests {
             out.stats.solver,
             checksum
         );
+    }
+
+    #[test]
+    fn min_score_gate_filters_low_relevance_and_keeps_matching_subset() {
+        let now_ms = 1_750_000_000_000_i64;
+        let (_, _, docs) = build_synthetic_corpus(4, now_ms);
+
+        // Case 1: Unrelated chitchat — low vector similarity, no BM25 hits -> 0 items
+        let low_vec = vec![
+            RankedHit {
+                id: "doc-00".into(),
+                score: 0.21,
+            },
+            RankedHit {
+                id: "doc-01".into(),
+                score: 0.18,
+            },
+            RankedHit {
+                id: "doc-02".into(),
+                score: 0.12,
+            },
+        ];
+        let out_empty = rank_and_assemble(&AssembleRequest {
+            bm25_hits: &[],
+            vector_hits: &low_vec,
+            docs_by_id: &docs,
+            current_domain: Some("cortex"),
+            related_domains: &[],
+            now_ms,
+            limit: 8,
+            max_tokens: 1200,
+            lambda: 0.7,
+            rrf_k: 60.0,
+            bm25_weight: 1.0,
+            vector_weight: 1.0,
+            category_ceilings: HashMap::new(),
+            min_score: 0.35,
+        });
+        assert!(out_empty.items.is_empty());
+        assert_eq!(out_empty.stats.used_tokens, 0);
+        assert_eq!(out_empty.filtered_below_min_score, 3);
+
+        // Case 2: Mixed — doc-00 passes via vector >= 0.35, doc-01 passes via BM25 + vector >= 0.35*0.7,
+        // doc-02 fails (BM25 hit but vector < 0.245), doc-03 fails (no BM25 and vector < 0.35)
+        let mixed_bm25 = vec![
+            RankedHit {
+                id: "doc-01".into(),
+                score: 8.5,
+            },
+            RankedHit {
+                id: "doc-02".into(),
+                score: 2.0,
+            },
+        ];
+        let mixed_vec = vec![
+            RankedHit {
+                id: "doc-00".into(),
+                score: 0.52,
+            },
+            RankedHit {
+                id: "doc-01".into(),
+                score: 0.26,
+            },
+            RankedHit {
+                id: "doc-03".into(),
+                score: 0.28,
+            },
+            RankedHit {
+                id: "doc-02".into(),
+                score: 0.10,
+            },
+        ];
+        let out_mixed = rank_and_assemble(&AssembleRequest {
+            bm25_hits: &mixed_bm25,
+            vector_hits: &mixed_vec,
+            docs_by_id: &docs,
+            current_domain: Some("cortex"),
+            related_domains: &[],
+            now_ms,
+            limit: 8,
+            max_tokens: 1200,
+            lambda: 0.7,
+            rrf_k: 60.0,
+            bm25_weight: 1.0,
+            vector_weight: 1.0,
+            category_ceilings: HashMap::new(),
+            min_score: 0.35,
+        });
+        assert_eq!(out_mixed.filtered_below_min_score, 2);
+        let kept_ids: HashSet<&str> = out_mixed.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(kept_ids.len(), 2);
+        assert!(kept_ids.contains("doc-00"));
+        assert!(kept_ids.contains("doc-01"));
+        let item_00 = out_mixed.items.iter().find(|i| i.id == "doc-00").unwrap();
+        assert!((item_00.raw_vector_score - 0.52).abs() < 1e-9);
+        assert!((item_00.raw_bm25_score - 0.0).abs() < 1e-9);
+        let item_01 = out_mixed.items.iter().find(|i| i.id == "doc-01").unwrap();
+        assert!((item_01.raw_vector_score - 0.26).abs() < 1e-9);
+        assert!((item_01.raw_bm25_score - 8.5).abs() < 1e-9);
+
+        // Case 3: BM25-only (no vector hits provided) -> genuine BM25 hits pass even with min_score > 0
+        let out_bm25_only = rank_and_assemble(&AssembleRequest {
+            bm25_hits: &mixed_bm25,
+            vector_hits: &[],
+            docs_by_id: &docs,
+            current_domain: Some("cortex"),
+            related_domains: &[],
+            now_ms,
+            limit: 8,
+            max_tokens: 1200,
+            lambda: 0.7,
+            rrf_k: 60.0,
+            bm25_weight: 1.0,
+            vector_weight: 1.0,
+            category_ceilings: HashMap::new(),
+            min_score: 0.35,
+        });
+        assert_eq!(out_bm25_only.items.len(), 2);
+        assert_eq!(out_bm25_only.filtered_below_min_score, 0);
     }
 }

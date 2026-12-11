@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -9,6 +10,7 @@ use cortex_algo::{
 };
 use cortex_store::markdown::NoteInput;
 use cortex_store::{AccessKind, ContextStore, SearchHit, StoredDoc};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::backend::{
@@ -17,6 +19,30 @@ use crate::backend::{
 };
 use crate::observability::{compute_audit, now_epoch_ms, AuditReport, LocalLogger, RecallLogEvent};
 use crate::{read_process_rss_kb, read_process_vm_hwm_kb};
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RecallFileConfig {
+    #[serde(default)]
+    pub min_score: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct PartialRecallConfigFile {
+    #[serde(default)]
+    recall: Option<RecallFileConfig>,
+}
+
+pub fn load_recall_config(data_dir: &Path) -> RecallFileConfig {
+    let path = data_dir.join("config.json");
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(_) => return RecallFileConfig::default(),
+    };
+    serde_json::from_str::<PartialRecallConfigFile>(&raw)
+        .ok()
+        .and_then(|c| c.recall)
+        .unwrap_or_default()
+}
 
 /// Production `ContextBackend` backed by `cortex-store` (SQLite FTS5 + vectors + Markdown)
 /// and `cortex-algo` (RRF + Domain Prior + ACT-R + MMR + MCKP), with zero-bloat JSONL observability.
@@ -255,6 +281,12 @@ impl ContextBackend for EngineBackend {
             docs_by_id.insert(mapped.id.clone(), mapped);
         }
 
+        let effective_min_score = params
+            .min_score
+            .or_else(|| load_recall_config(&self.data_dir).min_score)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+
         let assembled = rank_and_assemble(&AssembleRequest {
             bm25_hits: &bm25_hits,
             vector_hits: &vector_hits,
@@ -269,8 +301,10 @@ impl ContextBackend for EngineBackend {
             bm25_weight: 1.0,
             vector_weight: 1.0,
             category_ceilings: HashMap::new(),
+            min_score: effective_min_score,
         });
         let algo_ms = t_algo.elapsed().as_secs_f64() * 1000.0;
+        let filtered_low_score = assembled.filtered_below_min_score;
 
         let items: Vec<RecallItem> = assembled
             .items
@@ -286,6 +320,8 @@ impl ContextBackend for EngineBackend {
                 tokens: item.tokens,
                 utility: item.utility,
                 final_score: item.final_score,
+                raw_bm25_score: item.raw_bm25_score,
+                raw_vector_score: item.raw_vector_score,
             })
             .collect();
 
@@ -317,6 +353,7 @@ impl ContextBackend for EngineBackend {
             algo_ms,
             total_ms,
             hits: items.len(),
+            filtered_low_score,
             used_tokens: assembled.stats.used_tokens,
             max_tokens: assembled.stats.max_tokens,
             tier_counts: &tier_counts,
@@ -332,6 +369,8 @@ impl ContextBackend for EngineBackend {
                 "total_utility": assembled.stats.total_utility,
                 "tier_counts": tier_counts,
                 "skipped_count": assembled.stats.skipped_count,
+                "min_score": effective_min_score,
+                "filtered_low_score": filtered_low_score,
                 "solver": assembled.stats.solver,
                 "bm25_ms": bm25_ms,
                 "vector_ms": vector_ms,

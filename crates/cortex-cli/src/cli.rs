@@ -37,6 +37,7 @@ pub enum Command {
         domain: Option<String>,
         max_tokens: usize,
         limit: usize,
+        min_score: Option<f64>,
         json: bool,
         embed: Option<String>,
     },
@@ -108,7 +109,7 @@ USAGE:\n\
 COMMANDS:\n\
   init      [--dir <path>]\n\
   sync      [--dir <path>] [--embed <openrouter|local>]\n\
-  recall    <query> [--dir <path>] [--domain <d>] [--max-tokens <n>] [--limit <n>] [--embed <openrouter|local>] [--json]\n\
+  recall    <query> [--dir <path>] [--domain <d>] [--max-tokens <n>] [--limit <n>] [--min-score <f64>] [--embed <openrouter|local>] [--json]\n\
   read      <id> [--dir <path>] [--json]\n\
   index     [--dir <path>] [--domain <d>]\n\
   write     --title <t> --l0 <summary> [--dir <path>] [--domain <d>] [--category <c>]\n\
@@ -261,6 +262,7 @@ where
             let mut domain = None;
             let mut max_tokens = 2000usize;
             let mut limit = 8usize;
+            let mut min_score = None;
             let mut json = false;
             let mut embed = None;
             let mut i = 0;
@@ -275,6 +277,10 @@ where
                     "--limit" => {
                         let v = next_value(rest, &mut i, "--limit")?;
                         limit = parse_usize(&v, "--limit")?;
+                    }
+                    "--min-score" => {
+                        let v = next_value(rest, &mut i, "--min-score")?;
+                        min_score = Some(parse_f64(&v, "--min-score")?);
                     }
                     "--embed" => embed = Some(next_value(rest, &mut i, "--embed")?),
                     "--json" => json = true,
@@ -294,6 +300,7 @@ where
                 domain,
                 max_tokens,
                 limit,
+                min_score,
                 json,
                 embed,
             })
@@ -660,6 +667,8 @@ mod tests {
                 "1200",
                 "--limit",
                 "5",
+                "--min-score",
+                "0.35",
                 "--embed",
                 "local",
                 "--json"
@@ -671,6 +680,7 @@ mod tests {
                 domain: Some("infra".into()),
                 max_tokens: 1200,
                 limit: 5,
+                min_score: Some(0.35),
                 json: true,
                 embed: Some("local".into()),
             }
