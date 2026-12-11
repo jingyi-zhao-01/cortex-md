@@ -1,8 +1,6 @@
+/target
+crates/*/target
+crates/*/Cargo.lock
 .index/
-node_modules/
+*.sqlite*
 .DS_Store
-*.sqlite
-*.sqlite-wal
-*.sqlite-shm
-*.db-wal
-*.db-shm

@@ -1,0 +1,28 @@
+[package]
+name = "cortex-cli"
+version = "0.2.0"
+edition = "2021"
+description = "Ultra-lightweight Rust CLI, zero-tokio MCP server, and shared Unix socket daemon for cortex-md"
+license = "MIT"
+
+[lib]
+name = "cortex_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cortex-md"
+path = "src/main.rs"
+
+[dependencies]
+cortex-algo = { path = "../cortex-algo" }
+cortex-store = { path = "../cortex-store" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Stage 2 workspace root Cargo.toml will set release profile optimizations
+# for minimal binary size and RSS footprint:
+# [profile.release]
+# lto = true
+# strip = true
+# codegen-units = 1
+# panic = "abort"

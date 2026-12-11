@@ -1,188 +1,145 @@
-# `cortex-md`
+# cortex-md
 
-[![Node.js >= 24](https://img.shields.io/badge/node-%3E%3D24.0.0-brightgreen.svg)](https://nodejs.org/)
-[![Zero Dependencies](https://img.shields.io/badge/dependencies-0-blue.svg)](#requirements)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
+An ultra-lightweight, single-binary Rust local context engine and MCP server for AI coding agents.
 
-A **zero-dependency, local-first algorithmic context engine** for AI coding agents — powered by **Markdown + Git** as the human-auditable source of truth, **SQLite WAL + FTS5 + Float32 Vector** as a rebuildable derived index, a **5-stage cognitive retrieval & budget-packing pipeline**, and a native **JSON-RPC 2.0 MCP stdio server**.
+`cortex-md` stores human-readable Markdown memories organized by domain and progressive disclosure tier (`L0` / `L1` / `L2`), serves them over a **zero-tokio JSON-RPC 2.0 MCP server**, and lets 20+ concurrent agent sessions share **one ~7 MiB Unix socket daemon** with 0% idle CPU, automatic idle shutdown, and zero-bloat local JSONL observability.
 
----
+## Rust v0.2.0 vs Node.js v0.1.0 Benchmarks
 
-## Why Markdown + Git + SQLite WAL?
+Measured on Linux x86_64 (`cargo test --workspace --release -- --nocapture`) with a 200-document multi-domain corpus:
 
-- **Markdown + Git as Source of Truth**: Every memory is a plain `.md` file with YAML frontmatter (`domain`, `category`, `title`, `l0`, `tags`, timestamps) and progressive disclosure sections (`## Overview` for L1, `## Details` for L2). Diffable, editable in any editor, versioned with Git, and never locked inside a proprietary vector cloud.
-- **Rebuildable Derived SQLite Index**: Built on Node.js 24+'s native `node:sqlite` (`DatabaseSync`) with `PRAGMA journal_mode = WAL`, `busy_timeout = 5000`, `FTS5` BM25 (with CJK 2-gram + `camelCase`/`snake_case` pre-tokenization), and exact `Float32` cosine vector scan. Delete `.index/` anytime and rebuild it in ~150 ms with `cortex-md sync`.
-- **Safe Multi-Agent Concurrency**: Multiple agents read concurrently via SQLite WAL and stage new observations atomically into `inbox/` (temp-file + `renameSync`) with zero write collisions.
+| Metric | Node.js v0.1.0 | Rust v0.2.0 (`--release`) | Improvement |
+| --- | --- | --- | --- |
+| Distribution | Node.js runtime + `node_modules` | Single native binary (**4.72 MiB**) | Zero runtime deps |
+| Cold Start (`--version`) | ~60 ms | **0.82 ms** | **~73x faster** |
+| Live Memory (RSS) | ~55 MiB per session | **7.32 MiB** shared daemon (3 clients) | **~7.5x–22x lower** |
+| 200-Doc `sync` (parse + FTS5 + embed) | 177.2 ms | **37.59 ms** | **4.7x faster** |
+| 200-Doc `recall` (full pipeline) | 3.01 ms | **1.63 ms** (`bm25` 0.32ms / `vec` 0.15ms / `algo` 0.20ms) | **1.85x faster** |
+| MCKP vs Sequential (300-tok budget) | — | **+27.5%** utility / **+44.8%** utility/token density | Optimal tier packing |
+
+## Highlights
+
+- **Single Native Binary**: Zero runtime dependencies, no Node/Python interpreter overhead, no `tokio` or `clap` bloat, bundled SQLite3 with FTS5.
+- **Shared Unix Socket Single-Daemon**: Run `cortex-md mcp --shared` in every agent session. A lightweight stdio proxy connects to `<data_dir>/.index/cortex.sock` (auto-spawning the daemon on demand), sharing a single SQLite/index instance across all sessions and exiting cleanly after `--idle-secs`.
+- **Dual MCP Stream Framing**: Automatically detects and replies in either newline-delimited JSON (NDJSON) or LSP-style `Content-Length` framing.
+- **Five Core Retrieval Algorithms (`cortex-algo`)**:
+  1. **Reciprocal Rank Fusion (RRF)** — Fuses SQLite FTS5 BM25 (CJK bigram + camelCase/snake_case aware) and cosine vector search.
+  2. **Domain Prior Resolution** — Resolves explicit/repo/bot/group/CWD domains via `aliases.json` with automatic fallback to `global`.
+  3. **ACT-R Activation & Fatigue Decay** — Boosts frequently read L2 entries and decays stale or exposed-but-unread items by category half-life.
+  4. **MMR Diversity Re-ranking** — Maximal Marginal Relevance (`lambda`) suppresses near-duplicate memories.
+  5. **MCKP Token Budget Optimization** — Multiple-Choice Knapsack DP dynamically selects `L2` / `L1` / `L0` / `uri` tiers to maximize utility within `max_tokens`.
+- **Zero-Bloat Local Observability**: Rotating JSONL audit logs (`<data_dir>/.index/events.jsonl`, auto-rotating at 5 MiB, keeping `.1`..`.3`), `cortex-md logs`, and `cortex-md audit` with P50/P95/P99 recall latency, token tier stats, and Memory SNR/CTR noisy-memory detection.
+
+## Architecture
 
 ```text
-~/.cortex-md/                      # $CORTEX_MD_HOME (Git-tracked)
-├── aliases.json                   # cwd / repo / bot / group -> domain & relatedDomains
-├── inbox/                         # Atomic multi-agent staging area (default write target)
-├── archive/                       # Archived stale events (from offline consolidation)
-├── global/
-│   ├── INDEX.md                   # Auto-generated compact global index
-│   └── *.md                       # Frontmatter + L0 + ## Overview (L1) + ## Details (L2)
-├── domains/
-│   └── <domain>/                  # e.g., backend/, frontend/, ops/
-│       ├── INDEX.md               # Auto-generated domain index
-│       └── *.md
-└── .index/                        # Gitignored derived SQLite index (rebuildable via `sync`)
-    └── context.sqlite
+Agent Session 1 ──(stdio)──▶ cortex-md mcp --shared ──┐
+Agent Session 2 ──(stdio)──▶ cortex-md mcp --shared ──┼──(Unix socket)──▶ cortex-md daemon (~7.3 MiB RSS)
+Agent Session N ──(stdio)──▶ cortex-md mcp --shared ──┘                   ├── SQLite FTS5 + Vector Index
+                                                                           ├── Rotating events.jsonl
+                                                                           └── Auto-exits when idle
 ```
 
----
-
-## The 5-Stage Retrieval & Assembly Pipeline
-
-Every `context_recall` query executes a deterministic, pure-JS algorithmic pipeline:
-
-1. **RRF (Reciprocal Rank Fusion)** — Fuses lexical FTS5 BM25 hits and semantic vector hits (offline deterministic `LocalHashEmbedder` by default, or any OpenAI-compatible embedding endpoint via `CORTEX_MD_EMBED_URL`):
-   $$\text{RRF}(d) = \sum_{r \in \{\text{bm25}, \text{vec}\}} \frac{w_r}{k + \text{rank}_r(d)}, \quad k = 60$$
-
-2. **Domain Prior** — Resolves the active `domain` and `relatedDomains` by priority (`explicit > repo > bot > group > cwd > global`) via `aliases.json`:
-   - Current domain: `1.0` · Related domain: `0.9` · Global: `0.8` · Unrelated domain: `0.2`
-
-3. **ACT-R Activation & Recency Decay** — Models human memory activation with category-specific half-lives (`preference`/`architecture`: 180d, `entity`/`decision`: 120d, `experience`: 90d, `event`: 14d), base-level reinforcement from L2 `context_read` drill-downs, and gentle fatigue for repeatedly exposed but unclicked entries:
-   $$M(d) = \text{clip}\!\left(0.5^{\,\text{ageDays}/H_c} + 0.25 \ln\!\Big(1 + \sum_{t_i \in \text{reads}} (\Delta h_i + 1)^{-0.5}\Big) - \text{fatigue},\; 0.25,\; 1.6\right)$$
-
-4. **MMR (Maximal Marginal Relevance)** — Diversifies top candidates using embedding cosine similarity (or CJK + Latin Jaccard fallback) so near-duplicate notes don't crowd out distinct facets ($\lambda = 0.72$):
-   $$\text{MMR}(d) = \lambda \cdot \widehat{\text{rel}}(d) - (1 - \lambda) \max_{s \in S} \text{sim}(d, s)$$
-
-5. **MCKP (Multiple-Choice Knapsack Problem)** — Packs selected items strictly within `maxTokens` (default `1600`) by selecting the optimal disclosure tier $t \in \{\text{skip}, \text{uri}, \text{l0}, \text{l1}, \text{l2}\}$ per document via quantized exact DP (with deterministic marginal-utility greedy fallback for large budgets):
-   $$\max \sum_{i} \text{score}_i \cdot g(t_i) \quad \text{s.t.} \quad \sum_i \text{tokens}(i, t_i) \le B$$
-
----
-
-## Verified Benchmarks (200-Doc Real E2E Corpus)
-
-Measured on Node.js 24+ with zero mocks (`npm test`, `tests/e2e.test.mjs` & `tests/store.test.mjs`):
-
-| Metric | Measured Result |
-| --- | --- |
-| Full `sync` (200 Markdown docs, parse + hash + embed + FTS5 + SQLite) | **~110–185 ms** |
-| SQLite FTS5 BM25 search (200 docs) | **~0.34 ms** |
-| Float32 cosine vector scan (200 docs) | **~1.01 ms** |
-| Full E2E `recall` (BM25 + Vector + RRF + Domain + ACT-R + MMR + MCKP) | **~3.15 ms** |
-| MCKP vs Sequential Baseline (`maxTokens = 500`, 15 MMR candidates) | **12.023** utility (400 tok, **3.006**/100 tok) vs **10.985** utility (494 tok, **2.224**/100 tok) — **+9.5% utility, +35.2% token density** |
-
----
-
-## Requirements
-
-- **Node.js >= 24.0.0** (uses built-in `node:sqlite`, `node:test`, `node:crypto`, and native `fetch` — zero npm dependencies).
-
----
-
-## CLI Usage
-
-Run directly via `node ./src/cli.mjs` or install/link the `cortex-md` bin:
+## Quickstart
 
 ```bash
-# Initialize data directory, default aliases.json, and SQLite index
-cortex-md init [--dir ~/.cortex-md]
+# Build release binary
+cargo build --release
 
-# Incrementally sync Markdown files into the derived SQLite index
-cortex-md sync [--dir ~/.cortex-md]
+# Initialize a local knowledge store (defaults to ~/.cortex-md)
+cortex-md init
 
-# Recall token-budgeted context for a query
-cortex-md recall "sqlite wal checkpointing" --domain backend --max-tokens 1600 --limit 10
-cortex-md recall "deployment runbook" --json
-
-# Read full L2 document content (strips optional ctx:// prefix, reinforces ACT-R)
-cortex-md read ctx://domains/backend/sqlite-wal.md
-
-# Print global INDEX.md (+ optional domain INDEX.md)
-cortex-md index --domain backend
-
-# Write a note to inbox/ (default) or directly to a domain and sync (--direct)
+# Write a structured memory entry
 cortex-md write \
-  --title "SQLite WAL Mode" \
-  --l0 "Enable WAL mode and busy_timeout=5000 for concurrent local readers." \
-  --domain backend \
+  --domain my-project \
   --category decision \
-  --overview "WAL prevents reader/writer lock contention across parallel agents." \
-  --details "Set PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;" \
-  --tags "sqlite,performance" \
+  --title "Use Unix domain sockets for shared MCP daemon" \
+  --l0 "Multiple agent sessions share one cortex-md daemon over a local Unix socket." \
+  --overview "Avoids duplicate SQLite handles and keeps total memory under 10 MiB." \
+  --tags "architecture,mcp,daemon" \
   --direct
 
-# Inspect store, index, and inbox statistics
-cortex-md stats [--json]
+# Recall context within a token budget
+cortex-md recall "shared daemon socket" --domain my-project --max-tokens 1500
 
-# Start the zero-dependency JSON-RPC 2.0 MCP server over stdio
-cortex-md mcp [--dir ~/.cortex-md]
+# Read full L2 details for an entry
+cortex-md read <entry-id>
+
+# Inspect index, stats, logs, and local audit report
+cortex-md index --domain my-project
+cortex-md stats --json
+cortex-md logs --tail 30
+cortex-md logs --event recall --json
+cortex-md audit
+cortex-md audit --since-hours 24 --json
 ```
 
-### Environment Variables
+## Local Observability & Audit
 
-- `CORTEX_MD_HOME` (fallback: `LOCAL_CONTEXT_HOME`, `LOCAL_CONTEXT_DIR`) — Override default `~/.cortex-md` data directory.
-- `CORTEX_MD_EMBED_URL` / `CORTEX_MD_EMBED_KEY` / `CORTEX_MD_EMBED_MODEL` — Optional OpenAI-compatible embeddings endpoint (falls back cleanly to deterministic offline `LocalHashEmbedder` when unset or unreachable).
+Every `recall`, `read`, `write`, `sync`, `daemon`, and `error` operation appends a compact JSON line to `<data_dir>/.index/events.jsonl` (auto-rotated at 5 MiB with `.1`, `.2`, `.3` archives).
 
----
+- **`cortex-md logs [--dir <path>] [--tail <N>] [--event <kind>] [--json]`**: Reads rotated + active JSONL audit logs in chronological order (default `--tail 30`).
+- **`cortex-md audit [--dir <path>] [--since-hours <H>] [--json]`**: Combines `events.jsonl` and SQLite `access_log` to report:
+  - Recall latency percentiles (`P50` / `P95` / `P99`) and average per-stage breakdown (`bm25_ms`, `vector_ms`, `algo_ms`)
+  - Token budget utilization (`avg`, `P95`, and `L0`/`L1`/`L2`/`uri` tier distribution)
+  - **Memory SNR / CTR**: per-doc `exposes`, `reads`, `ctr = reads / exposes`, top valuable memories, and noisy memories (`exposes >= 3 && reads == 0`) ready for Dreaming cleanup
+  - Live process `VmRSS` and peak `VmHWM`
+- Set `CORTEX_MD_LOG=info` or `CORTEX_MD_LOG=debug` to mirror concise diagnostic lines to `stderr` (never `stdout`, keeping MCP JSON-RPC streams clean).
 
-## MCP Server Configuration
+## MCP Client Configuration
 
-`cortex-md mcp` speaks JSON-RPC 2.0 over stdio (supporting both newline-delimited JSON and `Content-Length` framing) and exposes 5 tools:
+Use `cortex-md mcp --shared` so concurrent sessions share a single lightweight daemon (or omit `--shared` for a standalone per-session stdio process).
 
-- `context_recall` — Hybrid retrieval + token-budgeted `<relevant-context>` assembly
-- `context_read` — Full L2 document read + ACT-R reinforcement
-- `context_index` — Global + optional domain `INDEX.md`
-- `context_write` — Atomic write to `inbox/` or directly into a domain (`direct: true`)
-- `context_stats` — Index, access-log, and inbox statistics
-
-### Antigravity (`mcp_config.json`)
+### Antigravity / Claude Code (`mcp_config.json` / `.mcp.json`)
 
 ```json
 {
   "mcpServers": {
     "cortex-md": {
-      "command": "node",
-      "args": ["/path/to/cortex-md/src/cli.mjs", "mcp"],
+      "command": "cortex-md",
+      "args": ["mcp", "--shared", "--idle-secs", "1800"],
       "env": {
-        "CORTEX_MD_HOME": "/path/to/.cortex-md"
+        "CORTEX_MD_HOME": "/path/to/your/.cortex-md"
       }
     }
   }
 }
 ```
 
-### Claude Code (`.mcp.json` or `claude mcp add`)
-
-```bash
-claude mcp add cortex-md -- env CORTEX_MD_HOME="$HOME/.cortex-md" node /path/to/cortex-md/src/cli.mjs mcp
-```
-
-### Codex (`~/.codex/config.toml`)
+### Codex (`config.toml`)
 
 ```toml
 [mcp_servers.cortex-md]
-command = "node"
-args = ["/path/to/cortex-md/src/cli.mjs", "mcp"]
+command = "cortex-md"
+args = ["mcp", "--shared", "--idle-secs", "1800"]
 
 [mcp_servers.cortex-md.env]
-CORTEX_MD_HOME = "/path/to/.cortex-md"
+CORTEX_MD_HOME = "/path/to/your/.cortex-md"
 ```
 
----
+## MCP Tools Exposed
 
-## Daily Offline Consolidation ("Dreaming")
+| Tool | Purpose |
+| --- | --- |
+| `context_recall` | Ranked recall with domain scoping, ACT-R, MMR diversity, and MCKP token-budgeted L0/L1/L2 disclosure |
+| `context_read` | Fetch full L2 Markdown content for a specific entry ID or `cortex://` URI (records L2 read) |
+| `context_index` | List a compact L0 index of entries (optionally filtered by domain) |
+| `context_write` | Persist a new L0/L1/L2 memory entry to staging or directly to a domain |
+| `context_stats` | Inspect entry counts, domains, exposures, recent audit summary, and live process RSS/VmHWM |
+| `context_audit` | Compute local observability audit report (latency P50/P95/P99, token tiers, Memory SNR/CTR) |
 
-Agents write new observations to `inbox/` by default to keep live turns fast and collision-free. Schedule a daily offline consolidation job using [`scripts/consolidate-prompt.md`](./scripts/consolidate-prompt.md) (via cron, systemd timer, or a scheduled coding-agent task) to:
+## Data Directory Resolution
 
-1. Deduplicate and merge `inbox/` notes into canonical domain Markdown files.
-2. Archive stale, unclicked `event` notes to `archive/YYYY-MM/`.
-3. Refresh `l0` one-liners, `## Overview` sections, and `INDEX.md` files.
-4. Run `cortex-md sync` and commit cleanly to Git.
+Precedence order:
+1. `--dir <path>` CLI flag
+2. `CORTEX_MD_HOME` environment variable
+3. `LOCAL_CONTEXT_HOME` environment variable
+4. `~/.cortex-md`
 
----
+## Daily Dreaming Consolidation
 
-## Development & Testing
-
-```bash
-npm test
-```
-
-Runs all 4 native `node:test` suites (`algo`, `store`, `mcp-cli`, and zero-mock `e2e`).
+See [scripts/consolidate-prompt.md](scripts/consolidate-prompt.md) for a generic scheduled prompt that promotes staged entries, merges duplicates, and prunes noisy or ephemeral notes.
 
 ## License
 
-[MIT](./LICENSE) © 2026 Jingyi Zhao
+MIT — see [LICENSE](LICENSE).

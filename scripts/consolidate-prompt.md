@@ -1,48 +1,29 @@
-# Daily Offline Consolidation ("Dreaming") Prompt
+# Daily Dreaming Consolidation Prompt (`cortex-md`)
 
-Use this prompt with a scheduled automation (e.g., cron, systemd timer, or a scheduled coding-agent job) running inside your `CORTEX_MD_HOME` directory (default `~/.cortex-md`).
+You are running the scheduled **Dreaming** memory consolidation pass for a local `cortex-md` knowledge base (`$CORTEX_MD_HOME`, default `~/.cortex-md`).
 
----
+## Goals
 
-## Prompt
+1. **Review Staging Entries**: Inspect newly staged notes under `staging/<domain>/<category>/` that were written by agent sessions over the last 24 hours.
+2. **Deduplicate & Merge**:
+   - Use `context_recall` or `context_index` to check whether a staged note overlaps with an existing durable entry in the target domain or `global`.
+   - If it extends or corrects an existing entry, merge the new facts into the canonical Markdown file and preserve a crisp L0 abstract (1 sentence) and L1 overview (2–4 sentences).
+   - If it is genuinely new and durable (reusable preference, architectural decision, debugging pattern, or project convention), promote it from `staging/` into `<domain>/<category>/`.
+3. **Prune Ephemeral Noise**:
+   - Discard one-off scratch notes, transient error logs, or duplicate entries that carry no lasting signal.
+   - Never store raw secrets, API keys, tokens, or personal credentials.
+4. **Normalize Progressive Tiers (L0 / L1 / L2)**:
+   - **L0**: Single high-signal sentence (< 25 words) suitable for compact index scanning.
+   - **L1**: Concise overview summarizing *when* and *why* the knowledge applies.
+   - **L2**: Full actionable details, commands, edge cases, and references.
+5. **Re-index & Verify**:
+   - Run `cortex-md sync` to refresh the local index and confirm zero parse errors.
+   - Run `cortex-md stats --json` and report a concise summary of promoted, merged, and pruned entries.
 
-You are running the daily offline **"Dreaming" consolidation** job for the `cortex-md` knowledge base at `$CORTEX_MD_HOME` (default `~/.cortex-md`).
+## Output Format
 
-Your goal is to keep the Markdown knowledge base clean, deduplicated, concise, and accurately indexed without losing important decisions, preferences, or architecture facts.
-
-### Step-by-step Procedure
-
-1. **Inspect current state**
-   - Run `cortex-md stats --json` and `git status -s`.
-   - List all files in `inbox/`. If `inbox/` is empty and no stale events require archiving, skip directly to step 4.
-
-2. **Triage & merge `inbox/` notes**
-   - Read each file in `inbox/`.
-   - For each note:
-     - Determine its canonical target domain (`global` or `domains/<domain>/`) and category (`decision`, `architecture`, `preference`, `experience`, `entity`, `event`).
-     - Search existing notes in the target domain (`domains/<domain>/`) and `global/` for overlapping topics using `cortex-md recall "<title> <l0>" --domain <domain> --limit 8`.
-     - If an existing note covers the same topic, **merge** the new information cleanly into that note (update `updated_at`, preserve key historical context, sharpen `l0` and `## Overview`).
-     - Otherwise, move/promote the note to a well-named Markdown file under `global/` or `domains/<domain>/` with clean YAML frontmatter (`domain`, `category`, `title`, `l0`, `tags`, `created_at`, `updated_at`) and `## Overview` + `## Details` sections.
-     - Remove the processed file from `inbox/`.
-
-3. **Archive stale events & refresh `INDEX.md`**
-   - Scan `event` notes older than 30 days that are no longer relevant to active work.
-   - Move stale events to `archive/YYYY-MM/` (creating the directory if needed) rather than deleting them outright.
-   - Ensure every active note has a crisp one-line `l0` summary (<= 180 chars) and a focused `## Overview` (L1) so MCKP budget packing remains high-density.
-
-4. **Rebuild index & verify**
-   - Run `cortex-md sync` and verify exit code `0`.
-   - Run `cortex-md stats` and confirm `inboxCount: 0` (or explain any intentionally deferred items).
-
-5. **Commit cleanly to Git**
-   - If the data directory is a Git repository and has changes (excluding `.index/`), stage tracked Markdown/config changes and create a single concise commit:
-     - `chore(context): daily consolidation (merged N inbox notes, archived M stale events)`
-   - Do **not** force-push or rewrite history.
-
-### Output Summary
-
-Report a concise summary covering:
-- Inbox notes processed (merged vs newly created)
-- Stale events archived
-- Sync stats (`added`, `updated`, `deleted`, `total`)
-- Git commit hash (if committed)
+Provide a brief Markdown summary:
+- **Promoted**: list of entry IDs moved to active domains
+- **Merged**: list of canonical entries updated
+- **Pruned**: count and brief reason for discarded staging notes
+- **Index Status**: total entries and sync confirmation

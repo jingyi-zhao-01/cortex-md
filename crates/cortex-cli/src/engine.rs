@@ -1,0 +1,480 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Instant;
+
+use cortex_algo::{
+    rank_and_assemble, resolve_domain, AccessEvent, AccessEventType, AliasesConfig,
+    AssembleRequest, CandidateDoc, DomainContext, RankedHit, TierTokens,
+};
+use cortex_store::markdown::NoteInput;
+use cortex_store::{AccessKind, ContextStore, SearchHit, StoredDoc};
+use serde_json::{json, Value};
+
+use crate::backend::{
+    format_relevant_context, ContextBackend, ReadResponse, RecallItem, RecallParams,
+    RecallResponse, WriteParams, WriteResponse,
+};
+use crate::observability::{
+    compute_audit, now_epoch_ms, AuditReport, LocalLogger, RecallLogEvent,
+};
+use crate::{read_process_rss_kb, read_process_vm_hwm_kb};
+
+/// Production `ContextBackend` backed by `cortex-store` (SQLite FTS5 + vectors + Markdown)
+/// and `cortex-algo` (RRF + Domain Prior + ACT-R + MMR + MCKP), with zero-bloat JSONL observability.
+pub struct EngineBackend {
+    data_dir: PathBuf,
+    source: String,
+    store: Mutex<ContextStore>,
+    logger: LocalLogger,
+}
+
+impl EngineBackend {
+    pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, String> {
+        Self::open_with_source(data_dir, "cli")
+    }
+
+    pub fn open_with_source(
+        data_dir: impl AsRef<Path>,
+        source: impl Into<String>,
+    ) -> Result<Self, String> {
+        let data_dir = data_dir.as_ref().to_path_buf();
+        let store = ContextStore::open(&data_dir)?;
+        let logger = LocalLogger::new(&data_dir);
+        Ok(Self {
+            data_dir,
+            source: source.into(),
+            store: Mutex::new(store),
+            logger,
+        })
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn logger(&self) -> &LocalLogger {
+        &self.logger
+    }
+
+    pub fn audit_report(&self, since_hours: Option<f64>) -> Result<AuditReport, String> {
+        let cutoff_ms = since_hours.map(|h| now_epoch_ms() - (h * 3_600_000.0) as i64);
+        let access_summaries = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|e| format!("Store lock error: {e}"))?;
+            store.get_doc_access_summary(cutoff_ms)?
+        };
+        compute_audit(&self.data_dir, since_hours, &access_summaries)
+    }
+}
+
+fn map_search_hits(hits: Vec<SearchHit>) -> Vec<RankedHit> {
+    hits.into_iter()
+        .map(|h| RankedHit {
+            id: h.id,
+            score: h.score,
+        })
+        .collect()
+}
+
+fn map_stored_doc(doc: StoredDoc) -> CandidateDoc {
+    let accesses = doc
+        .accesses
+        .into_iter()
+        .map(|a| AccessEvent {
+            event_type: match a.event_type {
+                AccessKind::Expose => AccessEventType::Expose,
+                AccessKind::Read => AccessEventType::Read,
+            },
+            ts_ms: a.ts_ms,
+        })
+        .collect();
+
+    CandidateDoc {
+        id: doc.id,
+        uri: doc.uri,
+        domain: doc.domain,
+        category: doc.category,
+        title: doc.title,
+        l0: doc.l0,
+        l1: doc.l1,
+        l2: doc.l2,
+        tokens: Some(TierTokens {
+            uri: doc.tokens.uri,
+            l0: doc.tokens.l0,
+            l1: doc.tokens.l1,
+            l2: doc.tokens.l2,
+        }),
+        embedding: doc.embedding,
+        created_at_ms: doc.created_at_ms,
+        updated_at_ms: doc.updated_at_ms,
+        accesses,
+    }
+}
+
+impl ContextBackend for EngineBackend {
+    fn init(&self) -> Result<Value, String> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|e| format!("Store lock error: {e}"))?;
+        if let Err(e) = store.init() {
+            self.logger.log_error("init", &e);
+            return Err(e);
+        }
+        Ok(json!({
+            "ok": true,
+            "data_dir": self.data_dir.display().to_string(),
+            "backend": "engine",
+            "initialized": true,
+            "rss_kb": read_process_rss_kb(),
+        }))
+    }
+
+    fn sync(&self) -> Result<Value, String> {
+        let mut store = self
+            .store
+            .lock()
+            .map_err(|e| format!("Store lock error: {e}"))?;
+        match store.sync() {
+            Ok(report) => {
+                self.logger.log_sync(
+                    report.added,
+                    report.updated,
+                    report.deleted,
+                    report.total,
+                    report.duration_ms,
+                );
+                Ok(json!({
+                    "ok": true,
+                    "data_dir": self.data_dir.display().to_string(),
+                    "backend": "engine",
+                    "added": report.added,
+                    "updated": report.updated,
+                    "deleted": report.deleted,
+                    "unchanged": report.unchanged,
+                    "total": report.total,
+                    "duration_ms": report.duration_ms,
+                    "rss_kb": read_process_rss_kb(),
+                }))
+            }
+            Err(e) => {
+                self.logger.log_error("sync", &e);
+                Err(e)
+            }
+        }
+    }
+
+    fn recall(&self, params: RecallParams) -> Result<RecallResponse, String> {
+        let total_started = Instant::now();
+        let candidate_pool = (params.limit.max(8) * 6).clamp(32, 200);
+
+        let (aliases_val, bm25_hits, bm25_ms, vector_hits, vector_ms, docs) = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|e| format!("Store lock error: {e}"))?;
+
+            let aliases_val = store.load_aliases_json();
+
+            let t_bm25 = Instant::now();
+            let bm25_raw = match store.search_bm25(&params.query, candidate_pool, None) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.logger.log_error("recall.bm25", &e);
+                    return Err(e);
+                }
+            };
+            let bm25_ms = t_bm25.elapsed().as_secs_f64() * 1000.0;
+
+            let t_vec = Instant::now();
+            let vector_raw = match store.search_vector(&params.query, candidate_pool, None) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.logger.log_error("recall.vector", &e);
+                    return Err(e);
+                }
+            };
+            let vector_ms = t_vec.elapsed().as_secs_f64() * 1000.0;
+
+            let mut seen = HashSet::with_capacity(bm25_raw.len() + vector_raw.len());
+            let mut ids = Vec::with_capacity(bm25_raw.len() + vector_raw.len());
+            for h in &bm25_raw {
+                if seen.insert(h.id.clone()) {
+                    ids.push(h.id.clone());
+                }
+            }
+            for h in &vector_raw {
+                if seen.insert(h.id.clone()) {
+                    ids.push(h.id.clone());
+                }
+            }
+
+            let docs = match store.get_docs_with_access(&ids) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.logger.log_error("recall.fetch", &e);
+                    return Err(e);
+                }
+            };
+
+            (
+                aliases_val,
+                map_search_hits(bm25_raw),
+                bm25_ms,
+                map_search_hits(vector_raw),
+                vector_ms,
+                docs,
+            )
+        };
+
+        let t_algo = Instant::now();
+        let aliases_cfg: AliasesConfig =
+            serde_json::from_value(aliases_val).unwrap_or_default();
+        let resolved = resolve_domain(
+            &DomainContext {
+                domain: params.domain.clone(),
+                repo: params.repo.clone(),
+                bot: params.bot.clone(),
+                group: params.group.clone(),
+                cwd: params.cwd.clone(),
+            },
+            &aliases_cfg,
+        );
+
+        let mut docs_by_id: HashMap<String, CandidateDoc> = HashMap::with_capacity(docs.len());
+        for doc in docs {
+            let mapped = map_stored_doc(doc);
+            docs_by_id.insert(mapped.id.clone(), mapped);
+        }
+
+        let assembled = rank_and_assemble(&AssembleRequest {
+            bm25_hits: &bm25_hits,
+            vector_hits: &vector_hits,
+            docs_by_id: &docs_by_id,
+            current_domain: resolved.domain.as_deref(),
+            related_domains: &resolved.related_domains,
+            now_ms: now_epoch_ms(),
+            limit: params.limit,
+            max_tokens: params.max_tokens,
+            lambda: params.lambda,
+            rrf_k: 60.0,
+            bm25_weight: 1.0,
+            vector_weight: 1.0,
+            category_ceilings: HashMap::new(),
+        });
+        let algo_ms = t_algo.elapsed().as_secs_f64() * 1000.0;
+
+        let items: Vec<RecallItem> = assembled
+            .items
+            .into_iter()
+            .map(|item| RecallItem {
+                id: item.id,
+                uri: item.uri,
+                domain: item.domain,
+                category: item.category,
+                title: item.title,
+                tier: item.tier.as_str().to_string(),
+                text: item.text,
+                tokens: item.tokens,
+                utility: item.utility,
+                final_score: item.final_score,
+            })
+            .collect();
+
+        if params.record_exposure && !items.is_empty() {
+            let exposed_ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
+            if let Ok(mut store) = self.store.lock() {
+                if let Err(e) = store.record_exposure(&exposed_ids) {
+                    self.logger.log_error("recall.record_exposure", &e);
+                }
+            }
+        }
+
+        let tier_counts: BTreeMap<String, usize> = assembled
+            .stats
+            .tier_counts
+            .into_iter()
+            .map(|(tier, count)| (tier.as_str().to_string(), count))
+            .collect();
+
+        let total_ms = total_started.elapsed().as_secs_f64() * 1000.0;
+        let context_text = format_relevant_context(&items);
+
+        self.logger.log_recall(&RecallLogEvent {
+            source: &self.source,
+            domain: resolved.domain.as_deref(),
+            query: &params.query,
+            bm25_ms,
+            vector_ms,
+            algo_ms,
+            total_ms,
+            hits: items.len(),
+            used_tokens: assembled.stats.used_tokens,
+            max_tokens: assembled.stats.max_tokens,
+            tier_counts: &tier_counts,
+        });
+
+        Ok(RecallResponse {
+            context_text,
+            items,
+            resolved_domain: resolved.domain,
+            stats: json!({
+                "used_tokens": assembled.stats.used_tokens,
+                "max_tokens": assembled.stats.max_tokens,
+                "total_utility": assembled.stats.total_utility,
+                "tier_counts": tier_counts,
+                "skipped_count": assembled.stats.skipped_count,
+                "solver": assembled.stats.solver,
+                "bm25_ms": bm25_ms,
+                "vector_ms": vector_ms,
+                "algo_ms": algo_ms,
+                "total_ms": total_ms,
+                "domain_source": resolved.source,
+                "backend": "engine",
+            }),
+            latency_ms: total_ms,
+        })
+    }
+
+    fn read(&self, id: &str) -> Result<ReadResponse, String> {
+        let mut store = self
+            .store
+            .lock()
+            .map_err(|e| format!("Store lock error: {e}"))?;
+        let doc = match store.get_doc(id) {
+            Ok(Some(d)) => d,
+            Ok(None) => {
+                let msg = format!("Context entry not found: {id}");
+                self.logger.log_error("read", &msg);
+                return Err(msg);
+            }
+            Err(e) => {
+                self.logger.log_error("read", &e);
+                return Err(e);
+            }
+        };
+
+        if let Err(e) = store.record_read(&doc.id) {
+            self.logger.log_error("read.record_read", &e);
+        }
+        self.logger.log_read(&doc.id);
+
+        Ok(ReadResponse {
+            id: doc.id,
+            uri: doc.uri,
+            title: doc.title,
+            domain: doc.domain,
+            category: doc.category,
+            l2_text: doc.l2,
+        })
+    }
+
+    fn index(&self, domain: Option<&str>) -> Result<String, String> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|e| format!("Store lock error: {e}"))?;
+        let target = domain.unwrap_or("global");
+        match store.get_domain_index(target) {
+            Ok(text) => Ok(text),
+            Err(e) => {
+                self.logger.log_error("index", &e);
+                Err(e)
+            }
+        }
+    }
+
+    fn write(&self, params: WriteParams) -> Result<WriteResponse, String> {
+        let mut store = self
+            .store
+            .lock()
+            .map_err(|e| format!("Store lock error: {e}"))?;
+        let note = NoteInput {
+            domain: params.domain.clone(),
+            category: params.category.clone(),
+            title: params.title,
+            l0: params.l0,
+            overview: params.overview,
+            details: params.details,
+            tags: params.tags,
+            author: params.author,
+        };
+        let receipt = match store.write_note(&note, params.direct) {
+            Ok(r) => r,
+            Err(e) => {
+                self.logger.log_error("write", &e);
+                return Err(e);
+            }
+        };
+        let synced = if params.direct {
+            match store.sync() {
+                Ok(_) => true,
+                Err(e) => {
+                    self.logger.log_error("write.sync", &e);
+                    return Err(e);
+                }
+            }
+        } else {
+            false
+        };
+
+        self.logger
+            .log_write(&receipt.id, &params.domain, &params.category, params.direct);
+
+        Ok(WriteResponse {
+            id: receipt.id,
+            path: receipt.path.display().to_string(),
+            filename: receipt.filename,
+            synced,
+        })
+    }
+
+    fn stats(&self) -> Result<Value, String> {
+        let (store_stats, access_summaries) = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|e| format!("Store lock error: {e}"))?;
+            let stats = match store.get_stats() {
+                Ok(s) => s,
+                Err(e) => {
+                    self.logger.log_error("stats", &e);
+                    return Err(e);
+                }
+            };
+            let access = store.get_doc_access_summary(None).unwrap_or_default();
+            (stats, access)
+        };
+
+        let audit = compute_audit(&self.data_dir, None, &access_summaries).ok();
+
+        Ok(json!({
+            "backend": "engine",
+            "data_dir": self.data_dir.display().to_string(),
+            "total_docs": store_stats.total_docs,
+            "by_domain": store_stats.by_domain,
+            "by_category": store_stats.by_category,
+            "expose_events": store_stats.expose_events,
+            "read_events": store_stats.read_events,
+            "inbox_count": store_stats.inbox_count,
+            "db_bytes": store_stats.db_bytes,
+            "rss_kb": read_process_rss_kb(),
+            "vm_hwm_kb": read_process_vm_hwm_kb(),
+            "audit_summary": audit.map(|a| json!({
+                "total_events": a.total_events,
+                "recall_p50_ms": a.recall_latency.p50_ms,
+                "recall_p95_ms": a.recall_latency.p95_ms,
+                "overall_ctr": a.memory_snr.overall_ctr,
+                "noisy_memories_count": a.memory_snr.noisy_memories.len(),
+            })),
+        }))
+    }
+
+    fn audit(&self, since_hours: Option<f64>) -> Result<Value, String> {
+        let report = self.audit_report(since_hours)?;
+        serde_json::to_value(&report).map_err(|e| format!("Failed to serialize audit report: {e}"))
+    }
+}

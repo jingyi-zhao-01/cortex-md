@@ -1,0 +1,934 @@
+pub mod db;
+pub mod embeddings;
+pub mod inbox;
+pub mod markdown;
+pub mod tokenizer;
+
+use crate::db::ContextDb;
+use crate::embeddings::{create_embedder_from_env, Embedder};
+use crate::inbox::{
+    atomic_write_file, list_inbox_notes, promote_inbox_note, write_direct_note, write_inbox_note,
+    WriteReceipt,
+};
+use crate::markdown::{parse_memory_markdown, render_domain_index, NoteInput};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+pub use crate::embeddings::{
+    cosine_similarity, decode_f32_le, encode_f32_le, LocalHashEmbedder, OpenAiCompatEmbedder,
+};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredTierTokens {
+    pub uri: usize,
+    pub l0: usize,
+    pub l1: usize,
+    pub l2: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccessKind {
+    Expose,
+    Read,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessRecord {
+    pub event_type: AccessKind,
+    pub ts_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredDoc {
+    pub id: String,
+    pub uri: String,
+    pub domain: String,
+    pub category: String,
+    pub title: String,
+    pub l0: String,
+    pub l1: String,
+    pub l2: String,
+    pub tags: Vec<String>,
+    pub tokens: StoredTierTokens,
+    pub content_hash: String,
+    pub embed_model: String,
+    pub embedding: Option<Vec<f32>>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub accesses: Vec<AccessRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub id: String,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SyncReport {
+    pub added: usize,
+    pub updated: usize,
+    pub deleted: usize,
+    pub unchanged: usize,
+    pub total: usize,
+    pub duration_ms: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StoreStats {
+    pub total_docs: usize,
+    pub by_domain: HashMap<String, usize>,
+    pub by_category: HashMap<String, usize>,
+    pub expose_events: usize,
+    pub read_events: usize,
+    pub inbox_count: usize,
+    pub db_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocAccessSummary {
+    pub id: String,
+    pub uri: String,
+    pub domain: String,
+    pub category: String,
+    pub title: String,
+    pub exposes: usize,
+    pub reads: usize,
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn collect_markdown_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to read dir entry: {e}"))?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            collect_markdown_files(root, &path, out)?;
+        } else if path.is_file() && name.ends_with(".md") && name != "INDEX.md" {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| format!("failed to compute relative path: {e}"))?;
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            out.push((rel_str, path));
+        }
+    }
+    Ok(())
+}
+
+pub struct ContextStore {
+    data_dir: PathBuf,
+    db_path: PathBuf,
+    db: ContextDb,
+    embedder: Box<dyn Embedder>,
+}
+
+impl ContextStore {
+    pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, String> {
+        Self::open_with_embedder(data_dir, create_embedder_from_env())
+    }
+
+    pub fn open_with_embedder(
+        data_dir: impl AsRef<Path>,
+        embedder: Box<dyn Embedder>,
+    ) -> Result<Self, String> {
+        let data_dir = data_dir.as_ref().to_path_buf();
+        let db_path = data_dir.join(".index").join("context.sqlite");
+        let db = ContextDb::open(&db_path)?;
+        Ok(Self {
+            data_dir,
+            db_path,
+            db,
+            embedder,
+        })
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    pub fn init(&self) -> Result<(), String> {
+        for sub in ["global", "domains", "inbox", ".index"] {
+            fs::create_dir_all(self.data_dir.join(sub))
+                .map_err(|e| format!("failed to create {sub} directory: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn sync(&mut self) -> Result<SyncReport, String> {
+        let started = Instant::now();
+        let mut discovered: Vec<(String, PathBuf)> = Vec::new();
+        collect_markdown_files(&self.data_dir, &self.data_dir.join("global"), &mut discovered)?;
+        collect_markdown_files(&self.data_dir, &self.data_dir.join("domains"), &mut discovered)?;
+        discovered.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let existing_hashes = self.db.get_doc_hashes()?;
+        let embed_model_name = self.embedder.name().to_string();
+
+        let mut valid_ids: HashSet<String> = HashSet::with_capacity(discovered.len());
+        let mut to_upsert: Vec<StoredDoc> = Vec::new();
+        let mut added = 0usize;
+        let mut updated = 0usize;
+        let mut unchanged = 0usize;
+
+        for (rel_path, abs_path) in discovered {
+            let raw = fs::read_to_string(&abs_path)
+                .map_err(|e| format!("failed to read {}: {e}", abs_path.display()))?;
+            let mtime_ms = fs::metadata(&abs_path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or_else(now_epoch_ms);
+
+            let mut doc = parse_memory_markdown(&raw, &rel_path, mtime_ms);
+            valid_ids.insert(doc.id.clone());
+
+            match existing_hashes.get(&doc.id) {
+                Some((prev_hash, prev_model))
+                    if prev_hash == &doc.content_hash && prev_model == &embed_model_name =>
+                {
+                    unchanged += 1;
+                }
+                Some(_) => {
+                    updated += 1;
+                    let embed_input = format!(
+                        "{}\n{}\n{}\n{}",
+                        doc.title,
+                        doc.l0,
+                        doc.l1,
+                        doc.tags.join(" ")
+                    );
+                    doc.embedding = Some(self.embedder.embed(&embed_input));
+                    doc.embed_model = embed_model_name.clone();
+                    to_upsert.push(doc);
+                }
+                None => {
+                    added += 1;
+                    let embed_input = format!(
+                        "{}\n{}\n{}\n{}",
+                        doc.title,
+                        doc.l0,
+                        doc.l1,
+                        doc.tags.join(" ")
+                    );
+                    doc.embedding = Some(self.embedder.embed(&embed_input));
+                    doc.embed_model = embed_model_name.clone();
+                    to_upsert.push(doc);
+                }
+            }
+        }
+
+        self.db.upsert_docs_batch(&to_upsert)?;
+        let deleted = self.db.delete_missing(&valid_ids)?;
+
+        // Regenerate domain INDEX.md files when anything changed or INDEX.md is missing.
+        let all_docs = self.db.get_all_docs(None)?;
+        let mut by_domain: HashMap<String, Vec<StoredDoc>> = HashMap::new();
+        for doc in all_docs {
+            by_domain.entry(doc.domain.clone()).or_default().push(doc);
+        }
+
+        if self.data_dir.join("global").exists() {
+            by_domain.entry("global".to_string()).or_default();
+        }
+        if let Ok(entries) = fs::read_dir(self.data_dir.join("domains")) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                        if !name.starts_with('.') {
+                            by_domain.entry(name.to_string()).or_default();
+                        }
+                    }
+                }
+            }
+        }
+
+        for (domain, docs) in by_domain {
+            let dir = if domain == "global" {
+                self.data_dir.join("global")
+            } else {
+                self.data_dir.join("domains").join(&domain)
+            };
+            let index_path = dir.join("INDEX.md");
+            let rendered = render_domain_index(&domain, &docs);
+            let needs_write = match fs::read_to_string(&index_path) {
+                Ok(existing) => existing != rendered,
+                Err(_) => true,
+            };
+            if needs_write {
+                atomic_write_file(&dir, "INDEX.md", &rendered)?;
+            }
+        }
+
+        let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+        Ok(SyncReport {
+            added,
+            updated,
+            deleted,
+            unchanged,
+            total: valid_ids.len(),
+            duration_ms,
+        })
+    }
+
+    pub fn search_bm25(
+        &self,
+        query: &str,
+        limit: usize,
+        domain: Option<&str>,
+    ) -> Result<Vec<SearchHit>, String> {
+        self.db.search_bm25(query, limit, domain)
+    }
+
+    pub fn search_vector(
+        &self,
+        query: &str,
+        limit: usize,
+        domain: Option<&str>,
+    ) -> Result<Vec<SearchHit>, String> {
+        let qvec = self.embedder.embed(query);
+        self.db.search_vector(&qvec, limit, domain)
+    }
+
+    pub fn get_doc(&self, id: &str) -> Result<Option<StoredDoc>, String> {
+        self.db.get_doc_by_id_or_uri(id)
+    }
+
+    pub fn get_doc_access_summary(
+        &self,
+        since_ms: Option<i64>,
+    ) -> Result<Vec<DocAccessSummary>, String> {
+        self.db.get_doc_access_summary(since_ms)
+    }
+
+    pub fn get_docs_with_access(&self, ids: &[String]) -> Result<Vec<StoredDoc>, String> {
+        let mut access_map = self.db.get_access_map(ids)?;
+        let mut docs = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(mut doc) = self.db.get_doc_by_id(id)? {
+                doc.accesses = access_map.remove(id).unwrap_or_default();
+                docs.push(doc);
+            }
+        }
+        Ok(docs)
+    }
+
+    pub fn get_domain_index(&self, domain: &str) -> Result<String, String> {
+        let d = if domain.trim().is_empty() {
+            "global"
+        } else {
+            domain.trim()
+        };
+        let index_path = if d == "global" {
+            self.data_dir.join("global").join("INDEX.md")
+        } else {
+            self.data_dir.join("domains").join(d).join("INDEX.md")
+        };
+        if let Ok(content) = fs::read_to_string(&index_path) {
+            return Ok(content);
+        }
+        let docs = self.db.get_all_docs(Some(d))?;
+        Ok(render_domain_index(d, &docs))
+    }
+
+    pub fn record_exposure(&mut self, ids: &[String]) -> Result<(), String> {
+        self.db.record_access(ids, AccessKind::Expose, now_epoch_ms())
+    }
+
+    pub fn record_read(&mut self, id: &str) -> Result<(), String> {
+        self.db
+            .record_access(&[id.to_string()], AccessKind::Read, now_epoch_ms())
+    }
+
+    pub fn write_note(&self, note: &NoteInput, direct: bool) -> Result<WriteReceipt, String> {
+        if direct {
+            write_direct_note(&self.data_dir, note)
+        } else {
+            write_inbox_note(&self.data_dir, note)
+        }
+    }
+
+    pub fn list_inbox(&self) -> Result<Vec<(String, StoredDoc)>, String> {
+        list_inbox_notes(&self.data_dir)
+    }
+
+    pub fn promote_inbox(
+        &self,
+        filename: &str,
+        target_domain: Option<&str>,
+    ) -> Result<WriteReceipt, String> {
+        promote_inbox_note(&self.data_dir, filename, target_domain)
+    }
+
+    pub fn load_aliases_json(&self) -> serde_json::Value {
+        let path = self.data_dir.join("aliases.json");
+        match fs::read_to_string(path) {
+            Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({})),
+            Err(_) => serde_json::json!({}),
+        }
+    }
+
+    pub fn get_stats(&self) -> Result<StoreStats, String> {
+        let inbox_count = self.list_inbox().map(|v| v.len()).unwrap_or(0);
+        self.db.get_stats(inbox_count, &self.db_path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::markdown::render_memory_markdown;
+    use crate::tokenizer::{estimate_tokens, prepare_fts_query, prepare_fts_text};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let pid = std::process::id();
+            let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!(
+                "cortex-store-test-{label}-{pid}-{nanos}-{seq}"
+            ));
+            fs::create_dir_all(&path).expect("create temp test dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn test_tokenizer_cjk_and_code_identifiers() {
+        let fts = prepare_fts_text("量化算法与期权定价 camelCaseParser snake_case_token HTTPServer2");
+        assert!(fts.contains("算法"), "expected CJK bigram 算法 in `{fts}`");
+        assert!(fts.contains("期权"), "expected CJK bigram 期权 in `{fts}`");
+        assert!(fts.contains("camelcaseparser"));
+        assert!(fts.contains("camel"));
+        assert!(fts.contains("case"));
+        assert!(fts.contains("parser"));
+        assert!(fts.contains("snake_case_token"));
+        assert!(fts.contains("snake"));
+        assert!(fts.contains("token"));
+        assert!(fts.contains("http"));
+        assert!(fts.contains("server"));
+
+        // Single CJK char run is preserved.
+        assert_eq!(prepare_fts_text("树"), "树");
+
+        // Arbitrary punctuation/operators must never break FTS5 syntax.
+        let q = prepare_fts_query(r#""算法" OR foo:bar/baz-qux* (NOT) 期权?"#);
+        assert!(q.contains("\"算法\""));
+        assert!(q.contains("\"期权\""));
+        assert!(q.contains("\"foo\""));
+        assert!(q.contains("\"bar\""));
+
+        // Token estimation is CJK-aware.
+        assert_eq!(estimate_tokens("   "), 0);
+        assert!(estimate_tokens("算法期权记忆") >= 6);
+        assert!(estimate_tokens("hello world rust") >= 4);
+    }
+
+    #[test]
+    fn test_markdown_frontmatter_and_plain_fallback() {
+        let note = NoteInput {
+            domain: "quant".to_string(),
+            category: "research".to_string(),
+            title: "Options Pricing: Black-Scholes".to_string(),
+            l0: "Closed-form European option pricing formula.".to_string(),
+            overview: "Covers Black-Scholes PDE, Greeks, and implied volatility.".to_string(),
+            details: "Full derivation of d1, d2, delta, gamma, and vega.".to_string(),
+            tags: vec!["options".to_string(), "期权".to_string()],
+            author: "tester".to_string(),
+        };
+
+        let rendered = render_memory_markdown("opt-bs-01", &note, "2026-12-11T00:00:00Z");
+        let parsed = parse_memory_markdown(&rendered, "domains/quant/opt-bs-01.md", 12345);
+
+        assert_eq!(parsed.id, "opt-bs-01");
+        assert_eq!(parsed.domain, "quant");
+        assert_eq!(parsed.category, "research");
+        assert_eq!(parsed.title, "Options Pricing: Black-Scholes");
+        assert_eq!(parsed.l0, "Closed-form European option pricing formula.");
+        assert!(parsed.l1.contains("Black-Scholes PDE"));
+        assert!(parsed.l2.contains("Full derivation"));
+        assert_eq!(parsed.tags, vec!["options", "期权"]);
+        assert_eq!(parsed.content_hash.len(), 64);
+        assert!(parsed.tokens.l0 > 0 && parsed.tokens.l1 > 0 && parsed.tokens.l2 > 0);
+
+        // Plain markdown fallback (no frontmatter, no Overview/Details).
+        let plain = "# Plain Rust Notes\n\nRust ownership guarantees memory safety without GC. More details follow here.\n\n## Lifetimes\nBorrow checker rules.\n";
+        let plain_doc = parse_memory_markdown(plain, "global/rust-notes.md", 99999);
+        assert_eq!(plain_doc.domain, "global");
+        assert_eq!(plain_doc.title, "Plain Rust Notes");
+        assert_eq!(
+            plain_doc.l0,
+            "Rust ownership guarantees memory safety without GC."
+        );
+        assert!(plain_doc.l0.chars().count() <= 180);
+        assert!(plain_doc.l1.chars().count() <= 500);
+        assert!(plain_doc.l1.contains("Plain Rust Notes"));
+        assert!(plain_doc.l2.contains("Borrow checker rules."));
+        assert_eq!(plain_doc.created_at_ms, 99999);
+
+        // Filename stem fallback when no H1.
+        let no_h1 = "Just a short memo without heading.";
+        let stem_doc = parse_memory_markdown(no_h1, "domains/ops/deploy-checklist.md", 555);
+        assert_eq!(stem_doc.domain, "ops");
+        assert_eq!(stem_doc.title, "deploy-checklist");
+    }
+
+    #[test]
+    fn test_incremental_sync_and_index_exclusion() {
+        let tmp = TempDirGuard::new("inc-sync");
+        let mut store = ContextStore::open_with_embedder(
+            tmp.path(),
+            Box::new(LocalHashEmbedder::new(256)),
+        )
+        .expect("open store");
+        store.init().expect("init store");
+
+        let g1 = tmp.path().join("global").join("alpha.md");
+        let d1 = tmp.path().join("domains").join("algo").join("beta.md");
+        fs::create_dir_all(d1.parent().unwrap()).unwrap();
+        fs::write(&g1, "# Alpha\n\nFirst global note about memory.\n").unwrap();
+        fs::write(&d1, "# Beta\n\nSecond domain note about sorting.\n").unwrap();
+
+        // First sync: 2 added.
+        let r1 = store.sync().expect("sync 1");
+        assert_eq!(r1.added, 2);
+        assert_eq!(r1.updated, 0);
+        assert_eq!(r1.deleted, 0);
+        assert_eq!(r1.unchanged, 0);
+        assert_eq!(r1.total, 2);
+
+        // Verify INDEX.md files were generated and NOT indexed as docs.
+        assert!(tmp.path().join("global").join("INDEX.md").is_file());
+        assert!(tmp.path().join("domains").join("algo").join("INDEX.md").is_file());
+        let g_idx = store.get_domain_index("global").expect("global index");
+        assert!(g_idx.contains("Alpha"));
+        let algo_idx = store.get_domain_index("algo").expect("algo index");
+        assert!(algo_idx.contains("Beta"));
+
+        // Second sync without changes: 0 added, 0 updated, 0 deleted, 2 unchanged.
+        let r2 = store.sync().expect("sync 2");
+        assert_eq!(r2.added, 0);
+        assert_eq!(r2.updated, 0);
+        assert_eq!(r2.deleted, 0);
+        assert_eq!(r2.unchanged, 2);
+        assert_eq!(r2.total, 2);
+
+        // Edit 1 file -> 1 updated, 1 unchanged.
+        fs::write(&g1, "# Alpha\n\nUpdated global note content.\n").unwrap();
+        let r3 = store.sync().expect("sync 3");
+        assert_eq!(r3.added, 0);
+        assert_eq!(r3.updated, 1);
+        assert_eq!(r3.deleted, 0);
+        assert_eq!(r3.unchanged, 1);
+        assert_eq!(r3.total, 2);
+
+        // Delete 1 file -> 1 deleted, 1 unchanged.
+        fs::remove_file(&d1).unwrap();
+        let r4 = store.sync().expect("sync 4");
+        assert_eq!(r4.added, 0);
+        assert_eq!(r4.updated, 0);
+        assert_eq!(r4.deleted, 1);
+        assert_eq!(r4.unchanged, 1);
+        assert_eq!(r4.total, 1);
+    }
+
+    #[test]
+    fn test_bm25_cjk_code_and_vector_search() {
+        let tmp = TempDirGuard::new("search");
+        let mut store = ContextStore::open_with_embedder(
+            tmp.path(),
+            Box::new(LocalHashEmbedder::new(256)),
+        )
+        .expect("open store");
+        store.init().expect("init");
+
+        let notes = [
+            NoteInput {
+                domain: "quant".into(),
+                category: "research".into(),
+                title: "期权定价与波动率曲面".into(),
+                l0: "深入解析欧式期权定价模型和隐含波动率校准。".into(),
+                overview: "使用 Black-Scholes 与局部波动率模型进行期权定价。".into(),
+                details: "核心函数 computeImpliedVol 和 implied_vol_surface。".into(),
+                tags: vec!["期权".into(), "quant".into()],
+                author: "alice".into(),
+            },
+            NoteInput {
+                domain: "cs".into(),
+                category: "algo".into(),
+                title: "动态规划算法总结".into(),
+                l0: "常见背包问题与区间DP算法模板。".into(),
+                overview: "涵盖最长递增子序列与图论最短路算法。".into(),
+                details: "实现函数 runDynamicProgramming 和 shortest_path_dijkstra。".into(),
+                tags: vec!["算法".into(), "dp".into()],
+                author: "bob".into(),
+            },
+            NoteInput {
+                domain: "global".into(),
+                category: "system".into(),
+                title: "长期记忆存储架构".into(),
+                l0: "基于 SQLite WAL 与 FTS5 的本地记忆引擎。".into(),
+                overview: "支持增量同步、BM25 检索与向量余弦检索。".into(),
+                details: "使用 contextStoreManager 与 fts_index_builder。".into(),
+                tags: vec!["记忆".into(), "sqlite".into()],
+                author: "carol".into(),
+            },
+        ];
+
+        for n in &notes {
+            store.write_note(n, true).expect("write direct note");
+        }
+        let report = store.sync().expect("sync");
+        assert_eq!(report.total, 3);
+
+        // CJK 2-char search: "算法"
+        let h_algo = store.search_bm25("算法", 5, None).expect("bm25 算法");
+        assert!(!h_algo.is_empty(), "expected hit for 算法");
+        let top_algo = store.get_doc(&h_algo[0].id).unwrap().unwrap();
+        assert_eq!(top_algo.domain, "cs");
+
+        // CJK 2-char search: "期权"
+        let h_opt = store.search_bm25("期权", 5, None).expect("bm25 期权");
+        assert!(!h_opt.is_empty(), "expected hit for 期权");
+        let top_opt = store.get_doc(&h_opt[0].id).unwrap().unwrap();
+        assert_eq!(top_opt.domain, "quant");
+
+        // camelCase & snake_case identifier search
+        let h_camel = store
+            .search_bm25("computeImpliedVol", 5, None)
+            .expect("bm25 camelCase");
+        assert!(!h_camel.is_empty());
+        assert_eq!(
+            store.get_doc(&h_camel[0].id).unwrap().unwrap().domain,
+            "quant"
+        );
+
+        let h_snake = store
+            .search_bm25("shortest_path_dijkstra", 5, None)
+            .expect("bm25 snake_case");
+        assert!(!h_snake.is_empty());
+        assert_eq!(store.get_doc(&h_snake[0].id).unwrap().unwrap().domain, "cs");
+
+        // FTS5 special characters must not error
+        let _ = store
+            .search_bm25(r#"期权: "test"* -foo/bar (AND OR)"#, 5, None)
+            .expect("special chars should not fail");
+
+        // Exact Float32 vector cosine search
+        let v_hits = store
+            .search_vector("欧式期权定价与波动率", 5, None)
+            .expect("vector search");
+        assert!(!v_hits.is_empty());
+        assert_eq!(
+            store.get_doc(&v_hits[0].id).unwrap().unwrap().domain,
+            "quant"
+        );
+        assert!(v_hits[0].score > 0.0);
+
+        // Domain filter
+        let v_cs = store
+            .search_vector("算法", 5, Some("cs"))
+            .expect("vector search domain");
+        assert_eq!(v_cs.len(), 1);
+        assert_eq!(store.get_doc(&v_cs[0].id).unwrap().unwrap().domain, "cs");
+
+        // f32 encode/decode round-trip
+        let sample = vec![0.125f32, -1.5, 0.0, std::f32::consts::PI];
+        assert_eq!(decode_f32_le(&encode_f32_le(&sample)), sample);
+    }
+
+    #[test]
+    fn test_concurrent_20_thread_inbox_writes_and_promote() {
+        let tmp = TempDirGuard::new("inbox-stress");
+        let data_dir = Arc::new(tmp.path().to_path_buf());
+        let mut handles = Vec::new();
+
+        for i in 0..20 {
+            let dir = Arc::clone(&data_dir);
+            handles.push(thread::spawn(move || {
+                let note = NoteInput {
+                    domain: "global".into(),
+                    category: "memo".into(),
+                    title: format!("Concurrent Note {i}"),
+                    l0: format!("Summary for concurrent note {i}."),
+                    overview: format!("Overview body {i}"),
+                    details: format!("Detailed payload from thread {i}"),
+                    tags: vec!["stress".into(), format!("t{i}")],
+                    author: format!("worker-{i}"),
+                };
+                write_inbox_note(&dir, &note).expect("atomic inbox write")
+            }));
+        }
+
+        let mut ids = HashSet::new();
+        let mut filenames = HashSet::new();
+        for h in handles {
+            let receipt = h.join().expect("thread panicked");
+            assert!(receipt.path.is_file());
+            assert!(ids.insert(receipt.id), "duplicate note id detected!");
+            assert!(
+                filenames.insert(receipt.filename),
+                "duplicate filename detected!"
+            );
+        }
+
+        let listed = list_inbox_notes(tmp.path()).expect("list inbox");
+        assert_eq!(listed.len(), 20);
+
+        // Promote one note to a custom domain and verify inbox shrinks to 19.
+        let first_file = listed[0].0.clone();
+        let promoted =
+            promote_inbox_note(tmp.path(), &first_file, Some("promoted_domain")).expect("promote");
+        assert!(promoted.path.is_file());
+        assert_eq!(list_inbox_notes(tmp.path()).unwrap().len(), 19);
+    }
+
+    #[test]
+    fn test_wal_concurrent_readers_and_writer() {
+        let tmp = TempDirGuard::new("wal-concurrency");
+        let db_path = Arc::new(tmp.path().join(".index").join("context.sqlite"));
+        let embedder = LocalHashEmbedder::new(64);
+
+        // Seed initial docs.
+        {
+            let mut db = ContextDb::open(db_path.as_ref()).expect("open seed db");
+            for i in 0..10 {
+                let mut doc = parse_memory_markdown(
+                    &format!("# Seed {i}\n\nSeed document {i} about WAL concurrency.\n"),
+                    &format!("global/seed-{i}.md"),
+                    1000 + i,
+                );
+                doc.embedding = Some(embedder.embed(&doc.l2));
+                doc.embed_model = embedder.name().to_string();
+                db.upsert_doc(&doc).expect("seed upsert");
+            }
+        }
+
+        let mut handles = Vec::new();
+
+        // 4 concurrent reader connections.
+        for r in 0..4 {
+            let p = Arc::clone(&db_path);
+            handles.push(thread::spawn(move || {
+                let db = ContextDb::open(p.as_ref()).expect("open reader db");
+                let emb = LocalHashEmbedder::new(64);
+                let qvec = emb.embed("WAL concurrency");
+                for _ in 0..25 {
+                    let bm = db.search_bm25("WAL", 5, None).expect("reader bm25");
+                    assert!(!bm.is_empty(), "reader {r} expected bm25 hits");
+                    let vh = db.search_vector(&qvec, 5, None).expect("reader vector");
+                    assert!(!vh.is_empty(), "reader {r} expected vector hits");
+                }
+            }));
+        }
+
+        // 1 concurrent writer connection.
+        {
+            let p = Arc::clone(&db_path);
+            handles.push(thread::spawn(move || {
+                let mut db = ContextDb::open(p.as_ref()).expect("open writer db");
+                let emb = LocalHashEmbedder::new(64);
+                for i in 10..40 {
+                    let mut doc = parse_memory_markdown(
+                        &format!("# Live {i}\n\nLive WAL write {i} concurrency test.\n"),
+                        &format!("global/live-{i}.md"),
+                        2000 + i,
+                    );
+                    doc.embedding = Some(emb.embed(&doc.l2));
+                    doc.embed_model = emb.name().to_string();
+                    db.upsert_doc(&doc).expect("writer upsert");
+                    db.record_access(&[doc.id.clone()], AccessKind::Expose, 3000 + i)
+                        .expect("writer access");
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("WAL worker thread panicked");
+        }
+
+        let db = ContextDb::open(db_path.as_ref()).expect("verify db");
+        assert_eq!(db.get_all_docs(None).unwrap().len(), 40);
+    }
+
+    #[test]
+    fn test_access_logging_aliases_and_stats() {
+        let tmp = TempDirGuard::new("stats-aliases");
+        let mut store = ContextStore::open_with_embedder(
+            tmp.path(),
+            Box::new(LocalHashEmbedder::new(256)),
+        )
+        .expect("open store");
+        store.init().expect("init");
+
+        // Missing aliases.json returns {}.
+        assert_eq!(store.load_aliases_json(), serde_json::json!({}));
+        fs::write(
+            tmp.path().join("aliases.json"),
+            r#"{"q":"quant","ai":"ml"}"#,
+        )
+        .unwrap();
+        assert_eq!(store.load_aliases_json()["q"], "quant");
+
+        let r1 = store
+            .write_note(
+                &NoteInput {
+                    domain: "global".into(),
+                    category: "decision".into(),
+                    title: "Use SQLite WAL".into(),
+                    l0: "Use WAL mode for multi-reader concurrency.".into(),
+                    overview: "WAL avoids reader/writer lock contention.".into(),
+                    details: "Configure busy_timeout = 5000ms.".into(),
+                    tags: vec!["sqlite".into()],
+                    author: "dev".into(),
+                },
+                true,
+            )
+            .expect("write direct");
+        store
+            .write_note(
+                &NoteInput {
+                    domain: "global".into(),
+                    category: "memo".into(),
+                    title: "Inbox Item".into(),
+                    l0: "Pending triage.".into(),
+                    overview: "Staged in inbox.".into(),
+                    details: "Needs review.".into(),
+                    tags: vec![],
+                    author: "dev".into(),
+                },
+                false,
+            )
+            .expect("write inbox");
+
+        store.sync().expect("sync");
+        store
+            .record_exposure(std::slice::from_ref(&r1.id))
+            .expect("expose");
+        store.record_read(&r1.id).expect("read");
+
+        let docs = store
+            .get_docs_with_access(std::slice::from_ref(&r1.id))
+            .expect("get_docs_with_access");
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].accesses.len(), 2);
+        assert_eq!(docs[0].accesses[0].event_type, AccessKind::Expose);
+        assert_eq!(docs[0].accesses[1].event_type, AccessKind::Read);
+
+        let stats = store.get_stats().expect("stats");
+        assert_eq!(stats.total_docs, 1);
+        assert_eq!(stats.inbox_count, 1);
+        assert_eq!(stats.expose_events, 1);
+        assert_eq!(stats.read_events, 1);
+        assert!(stats.db_bytes > 0);
+    }
+
+    #[test]
+    fn test_benchmark_200_docs() {
+        let tmp = TempDirGuard::new("bench-200");
+        let mut store = ContextStore::open_with_embedder(
+            tmp.path(),
+            Box::new(LocalHashEmbedder::new(256)),
+        )
+        .expect("open store");
+        store.init().expect("init");
+
+        let domains = ["global", "quant", "infra", "ml", "rust"];
+        for i in 0..200 {
+            let domain = domains[i % domains.len()];
+            let note = NoteInput {
+                domain: domain.to_string(),
+                category: if i % 2 == 0 { "research" } else { "engineering" }.to_string(),
+                title: format!("Benchmark Doc {i}: 算法与期权系统设计"),
+                l0: format!("文档 {i} 摘要：讨论分布式记忆检索、期权定价与 camelCaseEngine_{i}。"),
+                overview: format!(
+                    "Overview for document {i}. Covers SQLite WAL indexing, FTS5 BM25 tokenization, \
+                     float32 cosine similarity, and 量化算法性能优化."
+                ),
+                details: format!(
+                    "Detailed technical notes for document {i}.\n\
+                     Function: evaluatePortfolioRisk_{i} and compute_implied_vol_{i}.\n\
+                     This benchmark entry exercises Markdown parsing, SHA-256 hashing, \
+                     256-dim local feature hashing embeddings, and SQLite FTS5 indexing."
+                ),
+                tags: vec![
+                    domain.to_string(),
+                    "benchmark".to_string(),
+                    if i % 3 == 0 { "算法" } else { "期权" }.to_string(),
+                ],
+                author: "bench".to_string(),
+            };
+            store.write_note(&note, true).expect("write bench note");
+        }
+
+        let sync_report = store.sync().expect("bench sync");
+        assert_eq!(sync_report.total, 200);
+        assert_eq!(sync_report.added, 200);
+
+        let t_bm25 = Instant::now();
+        let bm25_hits = store
+            .search_bm25("算法 期权 evaluatePortfolioRisk", 10, None)
+            .expect("bench bm25");
+        let bm25_ms = t_bm25.elapsed().as_secs_f64() * 1000.0;
+        assert!(!bm25_hits.is_empty());
+
+        let t_vec = Instant::now();
+        let vec_hits = store
+            .search_vector("量化算法与期权定价性能优化", 10, None)
+            .expect("bench vector");
+        let vector_ms = t_vec.elapsed().as_secs_f64() * 1000.0;
+        assert!(!vec_hits.is_empty());
+
+        println!(
+            "[BENCHMARK 200 docs] sync_ms={:.3} bm25_ms={:.3} vector_ms={:.3}",
+            sync_report.duration_ms, bm25_ms, vector_ms
+        );
+    }
+}

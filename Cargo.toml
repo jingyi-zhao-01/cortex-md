@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/cortex-algo",
+  "crates/cortex-store",
+  "crates/cortex-cli",
+]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
