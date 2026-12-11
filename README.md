@@ -19,6 +19,49 @@ Measured on Linux x86_64 (`cargo test --workspace --release -- --nocapture`):
 | 200-Doc `recall` (full pipeline) | 3.01 ms | 1.63 ms | **1.49 ms** (`bm25` 0.18ms / `vec` 0.15ms / `algo` 0.20ms) | **~2.0x faster** |
 | MCKP vs Sequential (300-tok budget) | — | +27.5% utility | **+27.5%** utility / **+44.8%** utility/token density | Optimal tier packing |
 
+## `huggingface/recall-eval` Real Benchmark Results
+
+Evaluated against [`huggingface/recall-eval`](https://huggingface.co/datasets/huggingface/recall-eval) (**676 coding-agent transcript recall questions** across English, Chinese, and Portuguese with message-level ground truth) in persistent MCP mode (`max_tokens=1600`, zero leakage).
+
+### Full 6-Set Offline Baseline (`LocalHashEmbedder`, zero network)
+
+- **Corpus**: 676 questions across 6 sets, **104,737** indexed Markdown docs
+- **Total cold sync**: **43.5 s** across all 6 sets
+- **Peak memory**: **10.0–15.6 MiB** VmRSS (single persistent `cortex-md mcp` process per set)
+- **Accuracy**: **362 / 676 (53.55%) `found@8`**, **0.382 macro MRR** (0.341 micro MRR)
+
+| Set | Lang | Q | `hit@1` | `hit@5` | `found@8` | `MRR` | Reply p50 (chars / tok) | Sync (s) | P50 / P95 (ms) | Peak RSS (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `funes-memory` | `en` | 240 | 24 | 64 | 84 (35.0%) | 0.167 | 6,726 / 1,394 | 3.97 | 48.8 / 68.7 | 11.3 |
+| `sharegpt-en` | `en` | 100 | 65 | 88 | 90 (90.0%) | 0.736 | 7,034 / 1,492 | 0.68 | 15.8 / 19.9 | 10.0 |
+| `sharegpt-zh` | `zh` | 100 | 54 | 82 | 88 (88.0%) | 0.658 | 4,032 / 1,500 | 0.70 | 10.7 / 12.9 | 10.0 |
+| `swe-chat-zh` | `zh` | 100 | 12 | 30 | 42 (42.0%) | 0.205 | 5,049 / 1,458 | 11.17 | 72.0 / 101.5 | 12.4 |
+| `swe-chat-pt` | `pt` | 36 | 11 | 13 | 17 (47.2%) | 0.340 | 6,940 / 1,454 | 4.07 | 51.3 / 63.8 | 11.1 |
+| `thomasmustier-pi-sessions` | `en` | 100 | 9 | 33 | 41 (41.0%) | 0.185 | 6,934 / 1,371 | 22.92 | 236.7 / 301.6 | 15.6 |
+| **Overall (6 sets)** | — | **676** | **175** | **310** | **362 (53.55%)** | **0.382 macro** | — | **43.5** | — | **10.0–15.6** |
+
+### Apples-to-Apples 3-Set Comparison (440 Q): BM25 vs Offline `LocalHash` vs OpenRouter `qwen/qwen3-embedding-8b@512`
+
+| Set (Q) | Published BM25 Baseline (`found@8` / `MRR` / p50 chars) | Offline `LocalHash` (`found@8` / `MRR` / p50 chars) | `cortex-md` + OpenRouter `qwen/qwen3-embedding-8b@512` (`found@8` / `hit@1` / `MRR` / p50 chars) | Peak RSS (OpenRouter) |
+| --- | --- | --- | --- | ---: |
+| `funes-memory` (240) | 112 (46.7%) / 0.261 / 16,300 chars | 84 (35.0%) / 0.167 / 6,726 chars | **123 (51.2%)** / 21.7% / **0.307** / **6,848 chars** (2.4x smaller reply) | 13.1 MiB |
+| `sharegpt-en` (100) | 94 (94.0%) / 0.513 / 7,900 chars | 90 (90.0%) / 0.736 / 7,034 chars | **98 (98.0%)** / **69%** / **0.813** / **7,030 chars** | 11.6 MiB |
+| `sharegpt-zh` (100) | 85 (85.0%) / 0.403 / 3,700 chars | 88 (88.0%) / 0.658 / 4,032 chars | **98 (98.0%)** / **67%** / **0.811** / 4,098 chars | 11.8 MiB |
+| **3-Set Total (440 Q)** | **291 (66.1%)** / **0.392 macro MRR** | **262 (59.5%)** / **0.520 macro MRR** | **319 (72.5%)** / **42.7% hit@1** / **0.643 macro MRR** | **11.6–13.1 MiB** |
+
+### Reproduce Locally
+
+```bash
+# Build release binary and run the local recall-eval harness (offline LocalHash by default)
+cargo build --release
+python3 benchmarks/recall-eval/run_recall_eval.py \
+  --cortex-bin target/release/cortex-md \
+  --max-tokens 1600 \
+  --ablation
+```
+
+See [benchmarks/recall-eval/README.md](benchmarks/recall-eval/README.md) for dataset setup, `--sets` / `--max-tokens` sweeps, OpenRouter embedding evaluation, and official `score.py` parity verification.
+
 ## Highlights
 
 - **Single Native Binary**: Zero runtime dependencies, no Node/Python interpreter overhead, no `tokio` or `clap` bloat, bundled SQLite3 with FTS5.
