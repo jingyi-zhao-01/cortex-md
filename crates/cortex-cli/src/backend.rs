@@ -628,10 +628,7 @@ impl ContextBackend for MockBackend {
                         return false;
                     }
                 }
-                if params.unused && e.exposures > 0 {
-                    return false;
-                }
-                true
+                !(params.unused && e.exposures > 0)
             })
             .collect();
         filtered.sort_by(|a, b| b.exposures.cmp(&a.exposures).then_with(|| a.id.cmp(&b.id)));
