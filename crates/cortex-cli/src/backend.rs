@@ -36,6 +36,35 @@ fn default_author() -> String {
     "agent".to_string()
 }
 
+pub const DEFAULT_HITS_TOP: usize = 30;
+
+fn default_hits_top() -> usize {
+    DEFAULT_HITS_TOP
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HitsParams {
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub unused: bool,
+    #[serde(default = "default_hits_top")]
+    pub top: usize,
+}
+
+impl Default for HitsParams {
+    fn default() -> Self {
+        Self {
+            category: None,
+            domain: None,
+            unused: false,
+            top: DEFAULT_HITS_TOP,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecallParams {
     pub query: String,
@@ -156,6 +185,13 @@ pub trait ContextBackend: Send + Sync {
         Ok(json!({
             "backend": "mock",
             "rss_kb": read_process_rss_kb(),
+        }))
+    }
+    fn hits(&self, _params: HitsParams) -> Result<Value, String> {
+        Ok(json!({
+            "items": [],
+            "count": 0,
+            "unused_only": false,
         }))
     }
 }
@@ -573,6 +609,60 @@ impl ContextBackend for MockBackend {
             "domains": by_domain,
             "total_exposures": total_exposures,
             "rss_kb": read_process_rss_kb()
+        }))
+    }
+
+    fn hits(&self, params: HitsParams) -> Result<Value, String> {
+        let state = self.state.lock().map_err(|e| format!("Lock error: {e}"))?;
+        let mut filtered: Vec<&MockEntry> = state
+            .entries
+            .iter()
+            .filter(|e| {
+                if let Some(ref cat) = params.category {
+                    if e.category != *cat {
+                        return false;
+                    }
+                }
+                if let Some(ref dom) = params.domain {
+                    if e.domain != *dom {
+                        return false;
+                    }
+                }
+                if params.unused && e.exposures > 0 {
+                    return false;
+                }
+                true
+            })
+            .collect();
+        filtered.sort_by(|a, b| b.exposures.cmp(&a.exposures).then_with(|| a.id.cmp(&b.id)));
+        if params.top > 0 {
+            filtered.truncate(params.top);
+        }
+        let items: Vec<Value> = filtered
+            .into_iter()
+            .map(|e| {
+                json!({
+                    "id": e.id,
+                    "uri": e.uri,
+                    "domain": e.domain,
+                    "category": e.category,
+                    "title": e.title,
+                    "exposes": e.exposures,
+                    "reads": 0,
+                    "ctr": 0.0,
+                    "last_expose_ms": Value::Null,
+                    "last_read_ms": Value::Null,
+                    "updated_at_ms": 0,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "items": items,
+            "count": items.len(),
+            "unused_only": params.unused,
+            "category": params.category,
+            "domain": params.domain,
+            "top": params.top,
         }))
     }
 }

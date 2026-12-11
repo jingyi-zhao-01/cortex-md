@@ -1,6 +1,7 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
+use crate::backend::DEFAULT_HITS_TOP;
 use crate::dream::{DEFAULT_MAX_INBOX, DEFAULT_MIN_NOISE_EXPOSES};
 use crate::service::{DEFAULT_BACKUP_SYNC_INTERVAL, DEFAULT_BACKUP_TIME, DEFAULT_DREAM_TIME};
 use crate::VERSION;
@@ -80,6 +81,14 @@ pub enum Command {
         since_hours: Option<f64>,
         json: bool,
     },
+    Hits {
+        dir: Option<PathBuf>,
+        category: Option<String>,
+        domain: Option<String>,
+        unused: bool,
+        top: usize,
+        json: bool,
+    },
     Mcp {
         dir: Option<PathBuf>,
         shared: bool,
@@ -97,6 +106,7 @@ pub enum Command {
         model: Option<String>,
         max_inbox: usize,
         min_noise_exposes: usize,
+        unused_experience_days: Option<u64>,
         json: bool,
     },
     Backup {
@@ -141,9 +151,10 @@ COMMANDS:\n\
   stats     [--dir <path>] [--json]\n\
   logs      [--dir <path>] [--tail <N>] [--event <kind>] [--json]\n\
   audit     [--dir <path>] [--since-hours <H>] [--json]\n\
+  hits      [--dir <path>] [--category <c>] [--domain <d>] [--unused] [--top <N>] [--json]\n\
   mcp       [--dir <path>] [--shared] [--idle-secs <n>] [--embed <openrouter|local>]\n\
   daemon    [--dir <path>] [--idle-secs <n>] [--embed <openrouter|local>]\n\
-  dream     [--dir <path>] [--dry-run] [--model <m>] [--max-inbox <n>] [--min-noise-exposes <n>] [--json]\n\
+  dream     [--dir <path>] [--dry-run] [--model <m>] [--max-inbox <n>] [--min-noise-exposes <n>] [--unused-experience-days <days>] [--json]\n\
   backup    [--dir <path>] [--snapshot] [--bucket <b>] [--prefix <p>] [--region <r>] [--endpoint-url <u>] [--dry-run] [--json]\n\
   restore   [--dir <path>] [--from <s3-uri|latest|latest-snapshot|name>] [--bucket <b>] [--prefix <p>] [--region <r>] [--endpoint-url <u>] [--embed <openrouter|local>] [--no-sync] [--json]\n\
   service   install [--dir <path>] [--bin <path>] [--dream-time <HH:MM>] [--backup-time <HH:MM>] [--backup-sync-interval <6h>] [--with-backup] [--no-enable]\n\
@@ -491,6 +502,38 @@ where
                 json,
             })
         }
+        "hits" => {
+            let mut dir = None;
+            let mut category = None;
+            let mut domain = None;
+            let mut unused = false;
+            let mut top = DEFAULT_HITS_TOP;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--dir" => dir = Some(PathBuf::from(next_value(rest, &mut i, "--dir")?)),
+                    "--category" => category = Some(next_value(rest, &mut i, "--category")?),
+                    "--domain" => domain = Some(next_value(rest, &mut i, "--domain")?),
+                    "--unused" => unused = true,
+                    "--top" => {
+                        let v = next_value(rest, &mut i, "--top")?;
+                        top = parse_usize(&v, "--top")?;
+                    }
+                    "--json" => json = true,
+                    other => return Err(format!("Unknown argument for hits: {other}")),
+                }
+                i += 1;
+            }
+            Ok(Command::Hits {
+                dir,
+                category,
+                domain,
+                unused,
+                top,
+                json,
+            })
+        }
         "mcp" => {
             let mut dir = None;
             let mut shared = false;
@@ -546,6 +589,7 @@ where
             let mut model = None;
             let mut max_inbox = DEFAULT_MAX_INBOX;
             let mut min_noise_exposes = DEFAULT_MIN_NOISE_EXPOSES;
+            let mut unused_experience_days = None;
             let mut json = false;
             let mut i = 0;
             while i < rest.len() {
@@ -561,6 +605,10 @@ where
                         let v = next_value(rest, &mut i, "--min-noise-exposes")?;
                         min_noise_exposes = parse_usize(&v, "--min-noise-exposes")?;
                     }
+                    "--unused-experience-days" => {
+                        let v = next_value(rest, &mut i, "--unused-experience-days")?;
+                        unused_experience_days = Some(parse_u64(&v, "--unused-experience-days")?);
+                    }
                     "--json" => json = true,
                     other => return Err(format!("Unknown argument for dream: {other}")),
                 }
@@ -572,6 +620,7 @@ where
                 model,
                 max_inbox,
                 min_noise_exposes,
+                unused_experience_days,
                 json,
             })
         }
@@ -897,6 +946,8 @@ mod tests {
                 "25",
                 "--min-noise-exposes",
                 "7",
+                "--unused-experience-days",
+                "45",
                 "--json"
             ])
             .unwrap(),
@@ -906,6 +957,32 @@ mod tests {
                 model: Some("deepseek/deepseek-v4-flash-latest".into()),
                 max_inbox: 25,
                 min_noise_exposes: 7,
+                unused_experience_days: Some(45),
+                json: true,
+            }
+        );
+
+        assert_eq!(
+            parse_args([
+                "hits",
+                "--dir",
+                "/tmp/h",
+                "--category",
+                "experience",
+                "--domain",
+                "global",
+                "--unused",
+                "--top",
+                "15",
+                "--json"
+            ])
+            .unwrap(),
+            Command::Hits {
+                dir: Some(PathBuf::from("/tmp/h")),
+                category: Some("experience".into()),
+                domain: Some("global".into()),
+                unused: true,
+                top: 15,
                 json: true,
             }
         );

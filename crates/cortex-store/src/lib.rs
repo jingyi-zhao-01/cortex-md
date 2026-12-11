@@ -10,11 +10,13 @@ use crate::inbox::{
     atomic_write_file, list_inbox_notes, promote_inbox_note, write_direct_note, write_inbox_note,
     WriteReceipt,
 };
-use crate::markdown::{parse_memory_markdown, render_domain_index, NoteInput};
+use crate::markdown::{
+    embed_path_prefix, parse_memory_markdown, render_directory_index, NoteInput,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub use crate::embeddings::{
@@ -74,6 +76,8 @@ pub struct SearchHit {
 pub struct SyncReport {
     pub added: usize,
     pub updated: usize,
+    #[serde(default)]
+    pub moved: usize,
     pub deleted: usize,
     pub unchanged: usize,
     pub total: usize,
@@ -100,6 +104,29 @@ pub struct DocAccessSummary {
     pub title: String,
     pub exposes: usize,
     pub reads: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocHitStats {
+    pub id: String,
+    pub uri: String,
+    pub domain: String,
+    pub category: String,
+    pub title: String,
+    pub exposes: usize,
+    pub reads: usize,
+    pub ctr: f64,
+    pub last_expose_ms: Option<i64>,
+    pub last_read_ms: Option<i64>,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HitStatsQuery {
+    pub category: Option<String>,
+    pub domain: Option<String>,
+    pub unused_only: bool,
+    pub limit: Option<usize>,
 }
 
 fn now_epoch_ms() -> i64 {
@@ -139,6 +166,93 @@ fn collect_markdown_files(
         }
     }
     Ok(())
+}
+
+fn collect_index_files(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), String> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to read dir entry: {e}"))?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            collect_index_files(root, &path, out)?;
+        } else if path.is_file() && name == "INDEX.md" {
+            let parent = path.parent().unwrap_or(root);
+            let rel_dir = parent
+                .strip_prefix(root)
+                .map_err(|e| format!("failed to compute relative dir: {e}"))?;
+            let rel_str = rel_dir.to_string_lossy().replace('\\', "/");
+            out.push((rel_str, path));
+        }
+    }
+    Ok(())
+}
+
+fn format_embed_input(doc: &StoredDoc) -> String {
+    let prefix = embed_path_prefix(&doc.domain, &doc.uri);
+    format!(
+        "[{prefix}]\n{}\n{}\n{}\n{}",
+        doc.title,
+        doc.l0,
+        doc.l1,
+        doc.tags.join(" ")
+    )
+}
+
+fn dir_heading_from_rel(dir_rel: &str) -> &str {
+    if dir_rel == "global" {
+        "global"
+    } else if let Some(rest) = dir_rel.strip_prefix("domains/") {
+        rest
+    } else {
+        dir_rel
+    }
+}
+
+fn is_index_root(dir_rel: &str) -> bool {
+    if dir_rel == "global" {
+        return true;
+    }
+    if let Some(rest) = dir_rel.strip_prefix("domains/") {
+        return !rest.is_empty() && !rest.contains('/');
+    }
+    false
+}
+
+fn resolve_index_scope(scope: &str) -> Result<String, String> {
+    let trimmed = scope.trim().trim_matches('/');
+    let rel = if trimmed.is_empty() || trimmed == "global" {
+        "global".to_string()
+    } else if trimmed.starts_with("global/") || trimmed.starts_with("domains/") {
+        trimmed.to_string()
+    } else {
+        format!("domains/{trimmed}")
+    };
+
+    let p = Path::new(&rel);
+    if p.is_absolute() {
+        return Err(format!("Invalid index scope: {scope}"));
+    }
+    for comp in p.components() {
+        match comp {
+            Component::Normal(_) => {}
+            _ => return Err(format!("Invalid index scope: {scope}")),
+        }
+    }
+    Ok(rel)
 }
 
 pub struct ContextStore {
@@ -222,15 +336,8 @@ impl ContextStore {
         let embed_model_name = self.embedder.name().to_string();
         let embed_batch_size = self.embedder.preferred_batch_size().clamp(1, 256);
 
+        let mut parsed_docs: Vec<StoredDoc> = Vec::with_capacity(discovered.len());
         let mut valid_ids: HashSet<String> = HashSet::with_capacity(discovered.len());
-        let mut dirty_domains: HashSet<String> = HashSet::new();
-        let mut pending_embed_docs: Vec<StoredDoc> = Vec::with_capacity(embed_batch_size);
-        let mut pending_embed_texts: Vec<String> = Vec::with_capacity(embed_batch_size);
-        let mut pending_db_docs: Vec<StoredDoc> = Vec::with_capacity(DB_UPSERT_CHUNK_SIZE);
-
-        let mut added = 0usize;
-        let mut updated = 0usize;
-        let mut unchanged = 0usize;
 
         for (rel_path, abs_path) in discovered {
             let raw = fs::read_to_string(&abs_path)
@@ -242,43 +349,95 @@ impl ContextStore {
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or_else(now_epoch_ms);
 
-            let mut doc = parse_memory_markdown(&raw, &rel_path, mtime_ms);
+            let doc = parse_memory_markdown(&raw, &rel_path, mtime_ms);
             valid_ids.insert(doc.id.clone());
+            parsed_docs.push(doc);
+        }
 
+        // Index deleted docs by (content_hash, embed_model) so moved/renamed files reuse
+        // their cached embedding vector and migrate their historical access_log rows.
+        let mut deleted_by_hash: HashMap<(String, String), Vec<String>> = HashMap::new();
+        for (old_id, (old_hash, old_model, _, _)) in &existing_meta {
+            if !valid_ids.contains(old_id) {
+                deleted_by_hash
+                    .entry((old_hash.clone(), old_model.clone()))
+                    .or_default()
+                    .push(old_id.clone());
+            }
+        }
+        for ids in deleted_by_hash.values_mut() {
+            ids.sort();
+            ids.reverse();
+        }
+
+        let mut pending_embed_docs: Vec<StoredDoc> = Vec::with_capacity(embed_batch_size);
+        let mut pending_embed_texts: Vec<String> = Vec::with_capacity(embed_batch_size);
+        let mut pending_db_docs: Vec<StoredDoc> = Vec::with_capacity(DB_UPSERT_CHUNK_SIZE);
+        let mut migrated_access_ids: Vec<(String, String)> = Vec::new();
+
+        let mut added = 0usize;
+        let mut updated = 0usize;
+        let mut moved = 0usize;
+        let mut unchanged = 0usize;
+
+        for mut doc in parsed_docs {
             match existing_meta.get(&doc.id) {
-                Some((prev_hash, prev_model, _))
-                    if prev_hash == &doc.content_hash && prev_model == &embed_model_name =>
+                Some((prev_hash, prev_model, _, prev_uri))
+                    if prev_hash == &doc.content_hash
+                        && prev_model == &embed_model_name
+                        && prev_uri == &doc.uri =>
                 {
                     unchanged += 1;
                 }
-                Some((_, _, prev_domain)) => {
+                Some((prev_hash, prev_model, _, _))
+                    if prev_hash == &doc.content_hash && prev_model == &embed_model_name =>
+                {
+                    // Same id & content, only path/uri changed: reuse embedding, refresh DB/FTS.
+                    if let Some(vec) = self.db.get_doc_embedding(&doc.id)? {
+                        doc.embed_model = embed_model_name.clone();
+                        doc.embedding = Some(vec);
+                        pending_db_docs.push(doc);
+                        moved += 1;
+                    } else {
+                        updated += 1;
+                        let embed_input = format_embed_input(&doc);
+                        doc.embed_model = embed_model_name.clone();
+                        pending_embed_docs.push(doc);
+                        pending_embed_texts.push(embed_input);
+                    }
+                }
+                Some(_) => {
                     updated += 1;
-                    dirty_domains.insert(prev_domain.clone());
-                    dirty_domains.insert(doc.domain.clone());
-                    let embed_input = format!(
-                        "{}\n{}\n{}\n{}",
-                        doc.title,
-                        doc.l0,
-                        doc.l1,
-                        doc.tags.join(" ")
-                    );
+                    let embed_input = format_embed_input(&doc);
                     doc.embed_model = embed_model_name.clone();
                     pending_embed_docs.push(doc);
                     pending_embed_texts.push(embed_input);
                 }
                 None => {
-                    added += 1;
-                    dirty_domains.insert(doc.domain.clone());
-                    let embed_input = format!(
-                        "{}\n{}\n{}\n{}",
-                        doc.title,
-                        doc.l0,
-                        doc.l1,
-                        doc.tags.join(" ")
-                    );
-                    doc.embed_model = embed_model_name.clone();
-                    pending_embed_docs.push(doc);
-                    pending_embed_texts.push(embed_input);
+                    let key = (doc.content_hash.clone(), embed_model_name.clone());
+                    let matched_old_id = deleted_by_hash.get_mut(&key).and_then(|v| v.pop());
+                    if let Some(old_id) = matched_old_id {
+                        if let Some(vec) = self.db.get_doc_embedding(&old_id)? {
+                            doc.embed_model = embed_model_name.clone();
+                            doc.embedding = Some(vec);
+                            migrated_access_ids.push((old_id, doc.id.clone()));
+                            pending_db_docs.push(doc);
+                            moved += 1;
+                        } else {
+                            added += 1;
+                            migrated_access_ids.push((old_id, doc.id.clone()));
+                            let embed_input = format_embed_input(&doc);
+                            doc.embed_model = embed_model_name.clone();
+                            pending_embed_docs.push(doc);
+                            pending_embed_texts.push(embed_input);
+                        }
+                    } else {
+                        added += 1;
+                        let embed_input = format_embed_input(&doc);
+                        doc.embed_model = embed_model_name.clone();
+                        pending_embed_docs.push(doc);
+                        pending_embed_texts.push(embed_input);
+                    }
                 }
             }
 
@@ -289,11 +448,11 @@ impl ContextStore {
                     pending_db_docs.push(d);
                 }
                 pending_embed_texts.clear();
+            }
 
-                if pending_db_docs.len() >= DB_UPSERT_CHUNK_SIZE {
-                    self.db.upsert_docs_batch(&pending_db_docs)?;
-                    pending_db_docs.clear();
-                }
+            if pending_db_docs.len() >= DB_UPSERT_CHUNK_SIZE {
+                self.db.upsert_docs_batch(&pending_db_docs)?;
+                pending_db_docs.clear();
             }
         }
 
@@ -311,64 +470,117 @@ impl ContextStore {
             pending_db_docs.clear();
         }
 
-        for (id, (_, _, domain)) in &existing_meta {
-            if !valid_ids.contains(id) {
-                dirty_domains.insert(domain.clone());
-            }
+        // Migrate access_log BEFORE deleting old rows so hit history is preserved across moves.
+        if !migrated_access_ids.is_empty() {
+            self.db.migrate_access_log(&migrated_access_ids)?;
         }
 
-        let deleted = self.db.delete_missing_batch(&valid_ids)?;
+        let raw_deleted = self.db.delete_missing_batch(&valid_ids)?;
+        let deleted = raw_deleted.saturating_sub(moved);
 
-        // Ensure INDEX.md exists for every present domain directory; only regenerate domains
-        // that actually had changes or are missing their INDEX.md.
-        if self.data_dir.join("global").exists()
-            && !self.data_dir.join("global").join("INDEX.md").is_file()
-        {
-            dirty_domains.insert("global".to_string());
-        }
-        if let Ok(entries) = fs::read_dir(self.data_dir.join("domains")) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                        if !name.starts_with('.') && !path.join("INDEX.md").is_file() {
-                            dirty_domains.insert(name.to_string());
-                        }
-                    }
-                }
-            }
-        }
-
-        for domain in dirty_domains {
-            let dir = if domain == "global" {
-                self.data_dir.join("global")
-            } else {
-                self.data_dir.join("domains").join(&domain)
-            };
-            if !dir.exists() {
-                continue;
-            }
-            let docs = self.db.get_domain_index_docs(&domain)?;
-            let index_path = dir.join("INDEX.md");
-            let rendered = render_domain_index(&domain, &docs);
-            let needs_write = match fs::read_to_string(&index_path) {
-                Ok(existing) => existing != rendered,
-                Err(_) => true,
-            };
-            if needs_write {
-                atomic_write_file(&dir, "INDEX.md", &rendered)?;
-            }
-        }
+        self.regenerate_hierarchical_indices()?;
 
         let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(SyncReport {
             added,
             updated,
+            moved,
             deleted,
             unchanged,
             total: valid_ids.len(),
             duration_ms,
         })
+    }
+
+    fn regenerate_hierarchical_indices(&self) -> Result<(), String> {
+        let all_docs = self.db.get_all_index_docs()?;
+        let hit_counts = self.db.get_all_hit_counts()?;
+
+        let mut dir_docs: HashMap<String, Vec<StoredDoc>> = HashMap::new();
+        let mut dir_total_counts: HashMap<String, usize> = HashMap::new();
+        let mut dir_children: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut active_dirs: HashSet<String> = HashSet::new();
+
+        for doc in all_docs {
+            let Some((parent_dir, _)) = doc.uri.rsplit_once('/') else {
+                continue;
+            };
+            let parent_dir = parent_dir.to_string();
+            dir_docs.entry(parent_dir.clone()).or_default().push(doc);
+
+            let mut cur = parent_dir;
+            loop {
+                active_dirs.insert(cur.clone());
+                *dir_total_counts.entry(cur.clone()).or_insert(0) += 1;
+
+                if is_index_root(&cur) {
+                    break;
+                }
+                let Some((up, child_name)) = cur.rsplit_once('/') else {
+                    break;
+                };
+                if up.is_empty() || up == "domains" {
+                    break;
+                }
+                dir_children
+                    .entry(up.to_string())
+                    .or_default()
+                    .insert(child_name.to_string());
+                cur = up.to_string();
+            }
+        }
+
+        for dir_rel in &active_dirs {
+            let abs_dir = self.data_dir.join(dir_rel);
+            if !abs_dir.is_dir() {
+                continue;
+            }
+            let subdirs: Vec<(String, usize)> = dir_children
+                .get(dir_rel)
+                .map(|children| {
+                    children
+                        .iter()
+                        .map(|child| {
+                            let child_rel = format!("{dir_rel}/{child}");
+                            let count = dir_total_counts.get(&child_rel).copied().unwrap_or(0);
+                            (child.clone(), count)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let direct_docs = dir_docs.get(dir_rel).map(Vec::as_slice).unwrap_or(&[]);
+            let heading = dir_heading_from_rel(dir_rel);
+            let rendered =
+                render_directory_index(heading, dir_rel, &subdirs, direct_docs, &hit_counts);
+            let index_path = abs_dir.join("INDEX.md");
+            let needs_write = match fs::read_to_string(&index_path) {
+                Ok(existing) => existing != rendered,
+                Err(_) => true,
+            };
+            if needs_write {
+                atomic_write_file(&abs_dir, "INDEX.md", &rendered)?;
+            }
+        }
+
+        // Remove stale INDEX.md files from directories that no longer have docs/children.
+        let mut existing_indices: Vec<(String, PathBuf)> = Vec::new();
+        collect_index_files(
+            &self.data_dir,
+            &self.data_dir.join("global"),
+            &mut existing_indices,
+        )?;
+        collect_index_files(
+            &self.data_dir,
+            &self.data_dir.join("domains"),
+            &mut existing_indices,
+        )?;
+        for (rel_dir, abs_index) in existing_indices {
+            if !active_dirs.contains(&rel_dir) {
+                let _ = fs::remove_file(abs_index);
+            }
+        }
+
+        Ok(())
     }
 
     pub fn search_bm25(
@@ -401,6 +613,10 @@ impl ContextStore {
         self.db.get_doc_access_summary(since_ms)
     }
 
+    pub fn get_hit_stats(&self, query: &HitStatsQuery) -> Result<Vec<DocHitStats>, String> {
+        self.db.get_hit_stats(query)
+    }
+
     pub fn get_docs_with_access(&self, ids: &[String]) -> Result<Vec<StoredDoc>, String> {
         let mut access_map = self.db.get_access_map(ids)?;
         let mut docs = Vec::with_capacity(ids.len());
@@ -413,22 +629,40 @@ impl ContextStore {
         Ok(docs)
     }
 
-    pub fn get_domain_index(&self, domain: &str) -> Result<String, String> {
-        let d = if domain.trim().is_empty() {
-            "global"
-        } else {
-            domain.trim()
-        };
-        let index_path = if d == "global" {
-            self.data_dir.join("global").join("INDEX.md")
-        } else {
-            self.data_dir.join("domains").join(d).join("INDEX.md")
-        };
+    pub fn get_domain_index(&self, scope: &str) -> Result<String, String> {
+        let rel_dir = resolve_index_scope(scope)?;
+        let index_path = self.data_dir.join(&rel_dir).join("INDEX.md");
         if let Ok(content) = fs::read_to_string(&index_path) {
             return Ok(content);
         }
-        let docs = self.db.get_all_docs(Some(d))?;
-        Ok(render_domain_index(d, &docs))
+
+        // Dynamic fallback from DB for scopes without a materialized INDEX.md yet.
+        let prefix = format!("{rel_dir}/");
+        let all_docs = self.db.get_all_index_docs()?;
+        let hit_counts = self.db.get_all_hit_counts()?;
+
+        let mut direct_docs: Vec<StoredDoc> = Vec::new();
+        let mut child_counts: HashMap<String, usize> = HashMap::new();
+
+        for doc in all_docs {
+            if let Some(rest) = doc.uri.strip_prefix(&prefix) {
+                if let Some((child_dir, _)) = rest.split_once('/') {
+                    *child_counts.entry(child_dir.to_string()).or_insert(0) += 1;
+                } else {
+                    direct_docs.push(doc);
+                }
+            }
+        }
+
+        let subdirs: Vec<(String, usize)> = child_counts.into_iter().collect();
+        let heading = dir_heading_from_rel(&rel_dir);
+        Ok(render_directory_index(
+            heading,
+            &rel_dir,
+            &subdirs,
+            &direct_docs,
+            &hit_counts,
+        ))
     }
 
     pub fn record_exposure(&mut self, ids: &[String]) -> Result<(), String> {
@@ -1135,5 +1369,233 @@ mod tests {
             "10k-doc release sync took {:.1}ms (expected < 5000ms)",
             sync_report.duration_ms
         );
+    }
+
+    #[test]
+    fn test_hierarchical_index_hits_and_stale_cleanup() {
+        let tmp = TempDirGuard::new("hier-index");
+        let mut store =
+            ContextStore::open_with_embedder(tmp.path(), Box::new(LocalHashEmbedder::new(128)))
+                .expect("open store");
+        store.init().expect("init");
+
+        let pref_dir = tmp.path().join("global/preferences/hyprland");
+        let ent_dir = tmp.path().join("domains/strategy-tester/entities/aws");
+        fs::create_dir_all(&pref_dir).unwrap();
+        fs::create_dir_all(&ent_dir).unwrap();
+
+        let p1 = pref_dir.join("blur.md");
+        fs::write(
+            &p1,
+            "---\ndomain: global\ncategory: preference\ntitle: \"Hyprland Blur\"\nl0: \"Lightweight blur config.\"\n---\n\n## Overview\nUse lightweight blur.\n",
+        )
+        .unwrap();
+        let e1 = ent_dir.join("iam-role.md");
+        fs::write(
+            &e1,
+            "---\ndomain: strategy-tester\ncategory: entity\ntitle: \"OIDC Deploy Role\"\nl0: \"AWS IAM role for CI deploys.\"\n---\n\n## Overview\nOIDC role.\n",
+        )
+        .unwrap();
+
+        let r1 = store.sync().expect("sync 1");
+        assert_eq!(r1.total, 2);
+
+        // Record hits/reads and re-sync so INDEX.md reflects [hits: N | reads: M]
+        for _ in 0..3 {
+            store
+                .record_exposure(&["global/preferences/hyprland/blur".to_string()])
+                .unwrap();
+        }
+        store
+            .record_read("global/preferences/hyprland/blur")
+            .unwrap();
+        store.sync().expect("sync 2");
+
+        // Verify nested INDEX.md files exist and show subdirectories + hit counts
+        let global_idx = store.get_domain_index("global").expect("global idx");
+        assert!(global_idx.contains("## Subdirectories"));
+        assert!(global_idx.contains("**[preferences/](preferences/INDEX.md)** — 1 doc"));
+
+        let pref_idx = store
+            .get_domain_index("global/preferences")
+            .expect("global/preferences idx");
+        assert!(pref_idx.contains("**[hyprland/](hyprland/INDEX.md)** — 1 doc"));
+
+        let hypr_idx = store
+            .get_domain_index("global/preferences/hyprland")
+            .expect("hyprland idx");
+        assert!(hypr_idx.contains("[hits: 3 | reads: 1]"));
+        assert!(hypr_idx.contains("**[Hyprland Blur](blur.md)**"));
+
+        let aws_idx = store
+            .get_domain_index("domains/strategy-tester/entities/aws")
+            .expect("aws idx");
+        assert!(aws_idx.contains("**[OIDC Deploy Role](iam-role.md)**"));
+        assert!(aws_idx.contains("[hits: 0 | reads: 0]"));
+
+        // Verify directory-path FTS5 weighting finds doc by folder name ("hyprland", "aws")
+        let bm25_hypr = store.search_bm25("hyprland", 5, None).unwrap();
+        assert_eq!(bm25_hypr[0].id, "global/preferences/hyprland/blur");
+        let bm25_aws = store.search_bm25("aws", 5, None).unwrap();
+        assert_eq!(
+            bm25_aws[0].id,
+            "domains/strategy-tester/entities/aws/iam-role"
+        );
+
+        // Verify stale INDEX.md cleanup when folder becomes empty
+        fs::remove_file(&p1).unwrap();
+        store.sync().expect("sync 3");
+        assert!(!pref_dir.join("INDEX.md").exists());
+        assert!(!tmp.path().join("global/preferences/INDEX.md").exists());
+        assert!(!tmp.path().join("global/INDEX.md").exists());
+    }
+
+    #[test]
+    fn test_move_aware_sync_reuses_embedding_and_migrates_access_log() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingEmbedder {
+            inner: LocalHashEmbedder,
+            calls: Arc<AtomicUsize>,
+        }
+        impl Embedder for CountingEmbedder {
+            fn name(&self) -> &str {
+                self.inner.name()
+            }
+            fn dims(&self) -> usize {
+                self.inner.dims()
+            }
+            fn embed(&self, text: &str) -> Vec<f32> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.embed(text)
+            }
+            fn embed_batch(&self, texts: &[String]) -> Vec<Vec<f32>> {
+                self.calls.fetch_add(texts.len(), Ordering::SeqCst);
+                self.inner.embed_batch(texts)
+            }
+        }
+
+        let tmp = TempDirGuard::new("move-aware");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let embedder = CountingEmbedder {
+            inner: LocalHashEmbedder::new(128),
+            calls: Arc::clone(&calls),
+        };
+        let mut store =
+            ContextStore::open_with_embedder(tmp.path(), Box::new(embedder)).expect("open");
+        store.init().expect("init");
+
+        let old_path = tmp.path().join("global/experience-rust-tip.md");
+        fs::write(
+            &old_path,
+            "---\ndomain: global\ncategory: experience\ntitle: \"Rust Tip\"\nl0: \"Use cargo clippy.\"\n---\n\n## Overview\nAlways run clippy.\n",
+        )
+        .unwrap();
+
+        let r1 = store.sync().expect("sync 1");
+        assert_eq!(r1.added, 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Record 4 exposes + 2 reads on old id
+        for _ in 0..4 {
+            store
+                .record_exposure(&["global/experience-rust-tip".to_string()])
+                .unwrap();
+        }
+        store.record_read("global/experience-rust-tip").unwrap();
+        store.record_read("global/experience-rust-tip").unwrap();
+
+        // Move file to nested topic directory without modifying bytes
+        let new_dir = tmp.path().join("global/experiences/coding");
+        fs::create_dir_all(&new_dir).unwrap();
+        let new_path = new_dir.join("rust-tip.md");
+        fs::rename(&old_path, &new_path).unwrap();
+
+        let r2 = store.sync().expect("sync 2");
+        assert_eq!(r2.moved, 1);
+        assert_eq!(r2.added, 0);
+        assert_eq!(r2.deleted, 0);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "moved file must reuse cached embedding with 0 embedder calls"
+        );
+
+        // Verify access_log migrated to new id
+        let stats = store
+            .get_hit_stats(&HitStatsQuery {
+                category: Some("experience".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].id, "global/experiences/coding/rust-tip");
+        assert_eq!(stats[0].exposes, 4);
+        assert_eq!(stats[0].reads, 2);
+        assert!((stats[0].ctr - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_get_hit_stats_unused_and_category_filter() {
+        let tmp = TempDirGuard::new("hit-stats");
+        let mut store =
+            ContextStore::open_with_embedder(tmp.path(), Box::new(LocalHashEmbedder::new(128)))
+                .expect("open");
+        store.init().expect("init");
+
+        fs::write(
+            tmp.path().join("global/exp-hot.md"),
+            "---\ndomain: global\ncategory: experience\ntitle: \"Hot Exp\"\nl0: \"Used often.\"\nupdated_at: \"2026-12-10T00:00:00Z\"\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("global/exp-cold-old.md"),
+            "---\ndomain: global\ncategory: experience\ntitle: \"Cold Old Exp\"\nl0: \"Never used old.\"\nupdated_at: \"2026-01-01T00:00:00Z\"\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("global/exp-cold-new.md"),
+            "---\ndomain: global\ncategory: experience\ntitle: \"Cold New Exp\"\nl0: \"Never used new.\"\nupdated_at: \"2026-11-01T00:00:00Z\"\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("global/ent-1.md"),
+            "---\ndomain: global\ncategory: entity\ntitle: \"Entity 1\"\nl0: \"Some entity.\"\nupdated_at: \"2026-05-01T00:00:00Z\"\n---\n",
+        )
+        .unwrap();
+
+        store.sync().unwrap();
+        store
+            .record_exposure(&["global/exp-hot".to_string()])
+            .unwrap();
+        store
+            .record_exposure(&["global/exp-hot".to_string()])
+            .unwrap();
+        store.record_read("global/exp-hot").unwrap();
+
+        // Category = experience, default order (exposes DESC)
+        let exp_all = store
+            .get_hit_stats(&HitStatsQuery {
+                category: Some("experience".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(exp_all.len(), 3);
+        assert_eq!(exp_all[0].id, "global/exp-hot");
+        assert_eq!(exp_all[0].exposes, 2);
+        assert_eq!(exp_all[0].reads, 1);
+
+        // Unused experiences ordered oldest updated_at_ms ASC
+        let exp_unused = store
+            .get_hit_stats(&HitStatsQuery {
+                category: Some("experience".into()),
+                unused_only: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(exp_unused.len(), 2);
+        assert_eq!(exp_unused[0].id, "global/exp-cold-old");
+        assert_eq!(exp_unused[1].id, "global/exp-cold-new");
+        assert_eq!(exp_unused[0].exposes, 0);
     }
 }

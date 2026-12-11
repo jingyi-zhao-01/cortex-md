@@ -8,13 +8,13 @@ use cortex_algo::{
     rank_and_assemble, resolve_domain, AccessEvent, AccessEventType, AliasesConfig,
     AssembleRequest, CandidateDoc, DomainContext, RankedHit, TierTokens,
 };
-use cortex_store::markdown::NoteInput;
-use cortex_store::{AccessKind, ContextStore, SearchHit, StoredDoc};
+use cortex_store::markdown::{format_iso_utc, NoteInput};
+use cortex_store::{AccessKind, ContextStore, DocHitStats, HitStatsQuery, SearchHit, StoredDoc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::backend::{
-    format_relevant_context, ContextBackend, ReadResponse, RecallItem, RecallParams,
+    format_relevant_context, ContextBackend, HitsParams, ReadResponse, RecallItem, RecallParams,
     RecallResponse, WriteParams, WriteResponse,
 };
 use crate::observability::{compute_audit, now_epoch_ms, AuditReport, LocalLogger, RecallLogEvent};
@@ -100,6 +100,69 @@ impl EngineBackend {
         };
         compute_audit(&self.data_dir, since_hours, &access_summaries)
     }
+
+    pub fn hit_stats(&self, params: &HitsParams) -> Result<Vec<DocHitStats>, String> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|e| format!("Store lock error: {e}"))?;
+        store.get_hit_stats(&HitStatsQuery {
+            category: params.category.clone(),
+            domain: params.domain.clone(),
+            unused_only: params.unused,
+            limit: if params.top == 0 {
+                None
+            } else {
+                Some(params.top)
+            },
+        })
+    }
+}
+
+pub fn format_hits_human(items: &[DocHitStats], params: &HitsParams) -> String {
+    let mut out = String::new();
+    let mode = if params.unused {
+        "unused (0 hits, oldest first)"
+    } else {
+        "top hits"
+    };
+    let mut filters = Vec::new();
+    if let Some(ref cat) = params.category {
+        filters.push(format!("category={cat}"));
+    }
+    if let Some(ref dom) = params.domain {
+        filters.push(format!("domain={dom}"));
+    }
+    let filter_str = if filters.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", filters.join(", "))
+    };
+    out.push_str(&format!(
+        "cortex-md hits ({mode}{filter_str}, showing {}):\n",
+        items.len()
+    ));
+    if items.is_empty() {
+        out.push_str("  (no matching documents)\n");
+        return out;
+    }
+    out.push_str(&format!(
+        "  {:>5}  {:>5}  {:>6}  {:<20}  {:<11}  {:<36}  {}\n",
+        "HITS", "READS", "CTR", "LAST_HIT", "CATEGORY", "ID", "TITLE"
+    ));
+    for item in items {
+        let ctr_str = format!("{:.0}%", item.ctr * 100.0);
+        let last_ts = item.last_expose_ms.or(item.last_read_ms);
+        let last_str = match last_ts {
+            Some(ts) => format_iso_utc(ts),
+            None => format!("upd:{}", &format_iso_utc(item.updated_at_ms)[..10]),
+        };
+        out.push_str(&format!(
+            "  {:>5}  {:>5}  {:>6}  {:<20}  {:<11}  {:<36}  {}\n",
+            item.exposes, item.reads, ctr_str, last_str, item.category, item.id, item.title
+        ));
+    }
+    out
 }
 
 fn map_search_hits(hits: Vec<SearchHit>) -> Vec<RankedHit> {
@@ -185,6 +248,7 @@ impl ContextBackend for EngineBackend {
                     "backend": "engine",
                     "added": report.added,
                     "updated": report.updated,
+                    "moved": report.moved,
                     "deleted": report.deleted,
                     "unchanged": report.unchanged,
                     "total": report.total,
@@ -520,5 +584,17 @@ impl ContextBackend for EngineBackend {
     fn audit(&self, since_hours: Option<f64>) -> Result<Value, String> {
         let report = self.audit_report(since_hours)?;
         serde_json::to_value(&report).map_err(|e| format!("Failed to serialize audit report: {e}"))
+    }
+
+    fn hits(&self, params: HitsParams) -> Result<Value, String> {
+        let items = self.hit_stats(&params)?;
+        Ok(json!({
+            "items": items,
+            "count": items.len(),
+            "unused_only": params.unused,
+            "category": params.category,
+            "domain": params.domain,
+            "top": params.top,
+        }))
     }
 }

@@ -125,7 +125,7 @@ args = ["mcp", "--shared", "--idle-secs", "1800"]
 CORTEX_MD_HOME = "/path/to/your/.cortex-md"
 ```
 
-### 6. Daily CLI Workflows (`write`, `recall`, `dream`, `logs`, `audit`)
+### 6. Daily CLI Workflows (`write`, `recall`, `index`, `hits`, `dream`, `logs`, `audit`)
 
 ```bash
 # Write a structured memory entry (omit --direct to stage in inbox/)
@@ -141,9 +141,16 @@ cortex-md write \
 # Recall context within a token budget & inspect full L2 content
 cortex-md recall "shared daemon socket" --domain my-project --max-tokens 1500
 cortex-md read <entry-id>
-cortex-md index --domain my-project
 
-# Run offline memory consolidation (zero HTTP calls when inbox & noise are empty)
+# Browse auto-generated hierarchical INDEX.md (supports nested subpaths & shows [hits | reads])
+cortex-md index --domain global
+cortex-md index --domain global/preferences
+
+# Inspect top-hit or 0-hit unused memories
+cortex-md hits --category experience --top 20
+cortex-md hits --category experience --unused --top 20
+
+# Run offline memory consolidation (zero HTTP calls when inbox & noise are empty; refines existing experiences in place & protects entity/preference/architecture docs)
 cortex-md dream --dry-run
 cortex-md dream
 
@@ -159,10 +166,11 @@ cortex-md audit --since-hours 24
 | --- | --- |
 | `context_recall` | Ranked recall with domain scoping, ACT-R, MMR diversity, and MCKP token-budgeted L0/L1/L2 disclosure |
 | `context_read` | Fetch full L2 Markdown content for a specific entry ID or `cortex://` URI (records L2 read) |
-| `context_index` | List a compact L0 index of entries (optionally filtered by domain) |
+| `context_index` | List a compact hierarchical L0 index (with subdirectories and `[hits \| reads]`), filtered by domain or nested subpath (e.g. `global/preferences`) |
 | `context_write` | Persist a new L0/L1/L2 memory entry to `inbox/` or directly to a domain |
 | `context_stats` | Inspect entry counts, domains, exposures, recent audit summary, and live process RSS/VmHWM |
 | `context_audit` | Compute local observability audit report (latency P50/P95/P99, token tiers, Memory SNR/CTR) |
+| `context_hits` | Query per-document hit/read counts & CTR ordered by top hits, or 0-hit unused documents oldest-first |
 
 ## Benchmarks
 

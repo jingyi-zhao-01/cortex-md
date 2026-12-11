@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::{self, Command as ProcessCommand, Stdio};
 use std::sync::Arc;
 
-use cortex_cli::backend::{ContextBackend, RecallParams, WriteParams};
+use cortex_cli::backend::{ContextBackend, HitsParams, RecallParams, WriteParams};
 use cortex_cli::backup::{
     format_backup_human, format_restore_human, run_backup, run_restore, BackupCliOverrides,
     BackupOptions, RestoreOptions,
@@ -14,7 +14,7 @@ use cortex_cli::cli::{
 };
 use cortex_cli::daemon::{default_socket_path, run_daemon, run_shared_mcp_proxy};
 use cortex_cli::dream::{format_dream_human, run_dream, DreamOptions};
-use cortex_cli::engine::EngineBackend;
+use cortex_cli::engine::{format_hits_human, EngineBackend};
 use cortex_cli::mcp::run_stdio_loop;
 use cortex_cli::observability::{format_audit_human, format_logs_human, read_logs};
 use cortex_cli::service::{
@@ -212,6 +212,34 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
+        Command::Hits {
+            dir,
+            category,
+            domain,
+            unused,
+            top,
+            json,
+        } => {
+            let data_dir = resolve_data_dir(dir.as_deref());
+            let backend = EngineBackend::open_with_source(&data_dir, "cli")?;
+            let params = HitsParams {
+                category,
+                domain,
+                unused,
+                top,
+            };
+            if json {
+                let val = backend.hits(params)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+                );
+            } else {
+                let items = backend.hit_stats(&params)?;
+                print!("{}", format_hits_human(&items, &params));
+            }
+            Ok(())
+        }
         Command::Mcp {
             dir,
             shared,
@@ -262,6 +290,7 @@ fn run() -> Result<(), String> {
             model,
             max_inbox,
             min_noise_exposes,
+            unused_experience_days,
             json,
         } => {
             let data_dir = resolve_data_dir(dir.as_deref());
@@ -272,6 +301,7 @@ fn run() -> Result<(), String> {
                     model,
                     max_inbox,
                     min_noise_exposes,
+                    unused_experience_days,
                 },
             )?;
             if json {

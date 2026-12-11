@@ -1,7 +1,9 @@
 use crate::embeddings::{cosine_similarity, decode_f32_le, encode_f32_le};
+use crate::markdown::path_segments_for_fts;
 use crate::tokenizer::{prepare_fts_query, prepare_fts_text};
 use crate::{
-    AccessKind, AccessRecord, DocAccessSummary, SearchHit, StoreStats, StoredDoc, StoredTierTokens,
+    AccessKind, AccessRecord, DocAccessSummary, DocHitStats, HitStatsQuery, SearchHit, StoreStats,
+    StoredDoc, StoredTierTokens,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::cmp::Ordering;
@@ -10,6 +12,8 @@ use std::fs;
 use std::path::Path;
 
 pub const DB_UPSERT_CHUNK_SIZE: usize = 1000;
+
+pub type DocSyncMetaMap = HashMap<String, (String, String, String, String)>;
 
 pub struct ContextDb {
     conn: Connection,
@@ -202,7 +206,15 @@ impl ContextDb {
                     let fts_l0 = prepare_fts_text(&doc.l0);
                     let fts_l1 = prepare_fts_text(&doc.l1);
                     let fts_l2 = prepare_fts_text(&doc.l2);
-                    let fts_tags = prepare_fts_text(&doc.tags.join(" "));
+                    let path_seg = path_segments_for_fts(&doc.uri);
+                    let tags_with_path = if path_seg.is_empty() {
+                        doc.tags.join(" ")
+                    } else if doc.tags.is_empty() {
+                        path_seg
+                    } else {
+                        format!("{} {path_seg}", doc.tags.join(" "))
+                    };
+                    let fts_tags = prepare_fts_text(&tags_with_path);
 
                     let occupied: Option<i64> = check_fts_occupied
                         .query_row(params![new_rowid], |r| r.get(0))
@@ -394,13 +406,11 @@ impl ContextDb {
         Ok(map)
     }
 
-    /// Returns `id -> (content_hash, embed_model, domain)` for incremental sync.
-    pub fn get_doc_meta_for_sync(
-        &self,
-    ) -> Result<HashMap<String, (String, String, String)>, String> {
+    /// Returns `id -> (content_hash, embed_model, domain, uri)` for incremental & move-aware sync.
+    pub fn get_doc_meta_for_sync(&self) -> Result<DocSyncMetaMap, String> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, content_hash, embed_model, domain FROM docs")
+            .prepare("SELECT id, content_hash, embed_model, domain, uri FROM docs")
             .map_err(|e| format!("failed to prepare get_doc_meta_for_sync: {e}"))?;
         let rows = stmt
             .query_map([], |r| {
@@ -410,16 +420,191 @@ impl ContextDb {
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
                     ),
                 ))
             })
             .map_err(|e| format!("failed to query get_doc_meta_for_sync: {e}"))?;
         let mut map = HashMap::new();
         for row in rows {
-            let (id, triple) = row.map_err(|e| format!("failed to read doc meta row: {e}"))?;
-            map.insert(id, triple);
+            let (id, quad) = row.map_err(|e| format!("failed to read doc meta row: {e}"))?;
+            map.insert(id, quad);
         }
         Ok(map)
+    }
+
+    /// Fetches the stored embedding vector for a single doc ID (used for move-aware sync reuse).
+    pub fn get_doc_embedding(&self, id: &str) -> Result<Option<Vec<f32>>, String> {
+        let blob: Option<Option<Vec<u8>>> = self
+            .conn
+            .query_row(
+                "SELECT embedding FROM docs WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("failed to fetch embedding for {id}: {e}"))?;
+        Ok(blob.flatten().map(|b| decode_f32_le(&b)))
+    }
+
+    /// Migrates `access_log` rows from old doc IDs to new doc IDs when files are moved/renamed.
+    pub fn migrate_access_log(&mut self, migrations: &[(String, String)]) -> Result<usize, String> {
+        if migrations.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("failed to begin migrate_access_log tx: {e}"))?;
+        let mut total_migrated = 0usize;
+        {
+            let mut stmt = tx
+                .prepare_cached("UPDATE access_log SET doc_id = ?2 WHERE doc_id = ?1")
+                .map_err(|e| format!("failed to prepare migrate_access_log: {e}"))?;
+            for (old_id, new_id) in migrations {
+                if old_id == new_id {
+                    continue;
+                }
+                let changed = stmt.execute(params![old_id, new_id]).map_err(|e| {
+                    format!("failed to migrate access_log {old_id} -> {new_id}: {e}")
+                })?;
+                total_migrated += changed;
+            }
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit migrate_access_log tx: {e}"))?;
+        Ok(total_migrated)
+    }
+
+    /// Lightweight query loading index metadata for all docs without `l1`, `l2`, or `embedding` BLOBs.
+    pub fn get_all_index_docs(&self) -> Result<Vec<StoredDoc>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, uri, domain, category, title, l0, tags_json, created_at_ms, updated_at_ms
+                 FROM docs ORDER BY updated_at_ms DESC, id ASC",
+            )
+            .map_err(|e| format!("failed to prepare get_all_index_docs: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let tags_json: String = row.get(6)?;
+                let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+                Ok(StoredDoc {
+                    id: row.get(0)?,
+                    uri: row.get(1)?,
+                    domain: row.get(2)?,
+                    category: row.get(3)?,
+                    title: row.get(4)?,
+                    l0: row.get(5)?,
+                    l1: String::new(),
+                    l2: String::new(),
+                    tags,
+                    tokens: StoredTierTokens::default(),
+                    content_hash: String::new(),
+                    embed_model: String::new(),
+                    embedding: None,
+                    created_at_ms: row.get(7)?,
+                    updated_at_ms: row.get(8)?,
+                    accesses: Vec::new(),
+                })
+            })
+            .map_err(|e| format!("failed to query get_all_index_docs: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("failed to read get_all_index_docs: {e}"))
+    }
+
+    /// Returns `doc_id -> (exposes, reads)` across all rows in `access_log`.
+    pub fn get_all_hit_counts(&self) -> Result<HashMap<String, (usize, usize)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT doc_id,
+                        SUM(CASE WHEN event_type = 'expose' THEN 1 ELSE 0 END) AS exposes,
+                        SUM(CASE WHEN event_type = 'read' THEN 1 ELSE 0 END) AS reads
+                 FROM access_log
+                 GROUP BY doc_id",
+            )
+            .map_err(|e| format!("failed to prepare get_all_hit_counts: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (
+                        r.get::<_, i64>(1)?.max(0) as usize,
+                        r.get::<_, i64>(2)?.max(0) as usize,
+                    ),
+                ))
+            })
+            .map_err(|e| format!("failed to query get_all_hit_counts: {e}"))?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (id, counts) = row.map_err(|e| format!("failed to read hit count row: {e}"))?;
+            map.insert(id, counts);
+        }
+        Ok(map)
+    }
+
+    /// Returns per-doc hit statistics using LEFT JOIN so 0-hit docs are included when requested.
+    pub fn get_hit_stats(&self, query: &HitStatsQuery) -> Result<Vec<DocHitStats>, String> {
+        let mut sql = String::from(
+            "SELECT d.id, d.uri, d.domain, d.category, d.title,
+                    COALESCE(SUM(CASE WHEN a.event_type = 'expose' THEN 1 ELSE 0 END), 0) AS exposes,
+                    COALESCE(SUM(CASE WHEN a.event_type = 'read' THEN 1 ELSE 0 END), 0) AS reads,
+                    MAX(CASE WHEN a.event_type = 'expose' THEN a.ts_ms END) AS last_expose_ms,
+                    MAX(CASE WHEN a.event_type = 'read' THEN a.ts_ms END) AS last_read_ms,
+                    d.updated_at_ms
+             FROM docs d
+             LEFT JOIN access_log a ON a.doc_id = d.id
+             WHERE (?1 IS NULL OR d.category = ?1)
+               AND (?2 IS NULL OR d.domain = ?2)
+             GROUP BY d.id, d.uri, d.domain, d.category, d.title, d.updated_at_ms",
+        );
+
+        if query.unused_only {
+            sql.push_str(" HAVING exposes = 0 ORDER BY d.updated_at_ms ASC, d.id ASC");
+        } else {
+            sql.push_str(" ORDER BY exposes DESC, reads DESC, d.updated_at_ms DESC, d.id ASC");
+        }
+
+        if let Some(lim) = query.limit.filter(|&l| l > 0) {
+            sql.push_str(&format!(" LIMIT {lim}"));
+        }
+
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| format!("failed to prepare get_hit_stats: {e}"))?;
+
+        let rows = stmt
+            .query_map(
+                params![query.category.as_deref(), query.domain.as_deref()],
+                |r| {
+                    let exposes = r.get::<_, i64>(5)?.max(0) as usize;
+                    let reads = r.get::<_, i64>(6)?.max(0) as usize;
+                    let ctr = if exposes > 0 {
+                        reads as f64 / exposes as f64
+                    } else {
+                        0.0
+                    };
+                    Ok(DocHitStats {
+                        id: r.get(0)?,
+                        uri: r.get(1)?,
+                        domain: r.get(2)?,
+                        category: r.get(3)?,
+                        title: r.get(4)?,
+                        exposes,
+                        reads,
+                        ctr,
+                        last_expose_ms: r.get(7)?,
+                        last_read_ms: r.get(8)?,
+                        updated_at_ms: r.get(9)?,
+                    })
+                },
+            )
+            .map_err(|e| format!("failed to query get_hit_stats: {e}"))?;
+
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("failed to read get_hit_stats rows: {e}"))
     }
 
     /// Lightweight query for rendering domain `INDEX.md` without loading `l1`, `l2`, or `embedding` BLOBs.

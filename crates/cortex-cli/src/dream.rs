@@ -1,4 +1,6 @@
 use std::collections::hash_map::DefaultHasher;
+use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -9,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cortex_store::markdown::{format_iso_utc, render_memory_markdown, NoteInput};
-use cortex_store::{ContextStore, DocAccessSummary, StoredDoc};
+use cortex_store::{ContextStore, DocAccessSummary, HitStatsQuery, StoredDoc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -19,7 +21,8 @@ pub const DEFAULT_DREAM_PROVIDER: &str = "openrouter";
 pub const DEFAULT_OPENROUTER_CHAT_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
 pub const DEFAULT_DREAM_MODEL: &str = "deepseek/deepseek-v4-flash-latest";
 pub const DEFAULT_MAX_INBOX: usize = 50;
-pub const DEFAULT_MIN_NOISE_EXPOSES: usize = 5;
+pub const DEFAULT_MIN_NOISE_EXPOSES: usize = 10;
+pub const DEFAULT_UNUSED_EXPERIENCE_DAYS: u64 = 60;
 const OPENROUTER_REFERER: &str = "https://github.com/jingyi-zhao-01/cortex-md";
 const OPENROUTER_TITLE: &str = "cortex-md";
 const MAX_INDEX_SUMMARY_CHARS: usize = 12_000;
@@ -56,6 +59,7 @@ pub struct DreamOptions {
     pub model: Option<String>,
     pub max_inbox: usize,
     pub min_noise_exposes: usize,
+    pub unused_experience_days: Option<u64>,
 }
 
 impl Default for DreamOptions {
@@ -65,6 +69,7 @@ impl Default for DreamOptions {
             model: None,
             max_inbox: DEFAULT_MAX_INBOX,
             min_noise_exposes: DEFAULT_MIN_NOISE_EXPOSES,
+            unused_experience_days: None,
         }
     }
 }
@@ -99,6 +104,20 @@ pub struct MergeAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefineAction {
+    pub inbox_filename: String,
+    pub target_id: String,
+    #[serde(default)]
+    pub updated_l0: Option<String>,
+    #[serde(default)]
+    pub updated_overview: Option<String>,
+    #[serde(default)]
+    pub updated_details: Option<String>,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DropAction {
     pub inbox_filename: String,
     #[serde(default)]
@@ -110,6 +129,7 @@ pub struct DropAction {
 pub enum DreamAction {
     Promote(PromoteAction),
     Merge(MergeAction),
+    Refine(RefineAction),
     Drop(DropAction),
 }
 
@@ -136,6 +156,8 @@ pub struct DreamReport {
     pub planned_actions: Vec<DreamAction>,
     pub promoted: usize,
     pub merged: usize,
+    #[serde(default)]
+    pub refined: usize,
     pub dropped: usize,
     pub archived_noisy: usize,
     pub synced: bool,
@@ -288,7 +310,14 @@ pub fn resolve_llm_config(data_dir: &Path, cli_model: Option<&str>) -> ResolvedL
 fn is_protected_category(category: &str) -> bool {
     matches!(
         category.trim().to_ascii_lowercase().as_str(),
-        "preference" | "architecture"
+        "entity" | "preference" | "architecture"
+    )
+}
+
+fn is_auto_archivable_noisy_category(category: &str) -> bool {
+    matches!(
+        category.trim().to_ascii_lowercase().as_str(),
+        "case" | "event"
     )
 }
 
@@ -322,6 +351,7 @@ fn find_noisy_candidates(
         .filter(|doc| {
             doc.exposes >= min_noise_exposes
                 && doc.reads == 0
+                && is_auto_archivable_noisy_category(&doc.category)
                 && !is_protected_category(&doc.category)
                 && is_safe_relative_path(&doc.uri)
                 && data_dir.join(&doc.uri).is_file()
@@ -337,6 +367,87 @@ fn find_noisy_candidates(
         })
         .collect();
     out.sort_by(|a, b| b.exposes.cmp(&a.exposes).then_with(|| a.id.cmp(&b.id)));
+    out
+}
+
+fn find_stale_unused_experiences(
+    store: &ContextStore,
+    data_dir: &Path,
+    unused_experience_days: Option<u64>,
+    now_ms: i64,
+) -> Result<Vec<NoisyCandidate>, String> {
+    let Some(days) = unused_experience_days.filter(|&d| d > 0) else {
+        return Ok(Vec::new());
+    };
+    let cutoff_ms = now_ms - (days as i64).saturating_mul(86_400_000);
+    let unused = store.get_hit_stats(&HitStatsQuery {
+        category: Some("experience".to_string()),
+        domain: None,
+        unused_only: true,
+        limit: None,
+    })?;
+    Ok(unused
+        .into_iter()
+        .filter(|doc| {
+            doc.exposes == 0
+                && doc.reads == 0
+                && doc.updated_at_ms <= cutoff_ms
+                && is_safe_relative_path(&doc.uri)
+                && data_dir.join(&doc.uri).is_file()
+        })
+        .map(|doc| NoisyCandidate {
+            id: doc.id,
+            uri: doc.uri,
+            domain: doc.domain,
+            category: doc.category,
+            title: doc.title,
+            exposes: doc.exposes,
+            reads: doc.reads,
+        })
+        .collect())
+}
+
+fn collect_top_experiences_for_inbox(
+    store: &ContextStore,
+    inbox: &[(String, StoredDoc)],
+) -> BTreeMap<String, Vec<Value>> {
+    let mut domains: HashSet<String> = inbox.iter().map(|(_, d)| d.domain.clone()).collect();
+    domains.insert("global".to_string());
+    let mut sorted_domains: Vec<String> = domains.into_iter().collect();
+    sorted_domains.sort();
+
+    let mut out = BTreeMap::new();
+    for dom in sorted_domains {
+        let Ok(stats) = store.get_hit_stats(&HitStatsQuery {
+            category: Some("experience".to_string()),
+            domain: Some(dom.clone()),
+            unused_only: false,
+            limit: Some(15),
+        }) else {
+            continue;
+        };
+        if stats.is_empty() {
+            continue;
+        }
+        let mut entries = Vec::with_capacity(stats.len());
+        for s in stats {
+            let (l0, overview) = store
+                .get_doc(&s.id)
+                .ok()
+                .flatten()
+                .map(|d| (d.l0, d.l1))
+                .unwrap_or_default();
+            entries.push(json!({
+                "id": s.id,
+                "title": s.title,
+                "hits": s.exposes,
+                "reads": s.reads,
+                "l0": l0,
+                "overview": overview,
+            }));
+        }
+        out.insert(dom, entries);
+    }
     out
 }
 
@@ -379,10 +490,11 @@ fn collect_domain_indices(data_dir: &Path) -> Vec<(String, String)> {
 fn build_dream_prompts(
     inbox: &[(String, StoredDoc)],
     indices: &[(String, String)],
+    top_experiences: &BTreeMap<String, Vec<Value>>,
 ) -> (String, String) {
     let system_prompt = "\
 You are the offline memory consolidation engine for cortex-md.\n\
-Review staged inbox notes against existing domain INDEX.md summaries and return ONLY valid JSON.\n\
+Review staged inbox notes against existing domain INDEX.md summaries and top-hit existing experiences, and return ONLY valid JSON.\n\
 Output schema:\n\
 {\n\
   \"actions\": [\n\
@@ -406,6 +518,15 @@ Output schema:\n\
       \"append_details\": \"<new facts to append to Details>\"\n\
     },\n\
     {\n\
+      \"action\": \"refine\",\n\
+      \"inbox_filename\": \"<exact filename>\",\n\
+      \"target_id\": \"<existing experience doc id>\",\n\
+      \"updated_l0\": \"<optional refined single-sentence L0>\",\n\
+      \"updated_overview\": \"<optional refined L1 overview>\",\n\
+      \"updated_details\": \"<optional refined full L2 details replacing outdated guidance>\",\n\
+      \"reason\": \"<brief reason for refining in place>\"\n\
+    },\n\
+    {\n\
       \"action\": \"drop\",\n\
       \"inbox_filename\": \"<exact filename>\",\n\
       \"reason\": \"<brief reason>\"\n\
@@ -414,7 +535,8 @@ Output schema:\n\
 }\n\
 Rules:\n\
 - Emit exactly one action per inbox_filename.\n\
-- Merge when a note extends or updates an existing durable memory.\n\
+- Prefer \"refine\" when a note improves, corrects, or updates an existing experience in top_experiences_by_domain instead of creating a duplicate.\n\
+- Use \"merge\" when a note appends new facts to an existing non-experience memory.\n\
 - Promote durable, reusable knowledge; drop ephemeral scratch, duplicates, or noise.\n\
 - Never include API keys, passwords, or secrets.\n\
 - Respond with strict JSON only.";
@@ -450,6 +572,7 @@ Rules:\n\
 
     let user_prompt = json!({
         "inbox_notes": inbox_json,
+        "top_experiences_by_domain": top_experiences,
         "existing_domain_indices": index_summary,
     })
     .to_string();
@@ -521,6 +644,14 @@ pub fn parse_dream_actions(raw: &str) -> Result<Vec<DreamAction>, String> {
             actions.push(DreamAction::Merge(m));
         }
     }
+    if let Some(refines) = obj.get("refine").and_then(|v| v.as_array()) {
+        found_bucket = true;
+        for item in refines {
+            let r: RefineAction = serde_json::from_value(item.clone())
+                .map_err(|e| format!("Invalid refine action: {e}"))?;
+            actions.push(DreamAction::Refine(r));
+        }
+    }
     if let Some(drops) = obj.get("drop").and_then(|v| v.as_array()) {
         found_bucket = true;
         for item in drops {
@@ -533,7 +664,10 @@ pub fn parse_dream_actions(raw: &str) -> Result<Vec<DreamAction>, String> {
     if found_bucket {
         Ok(actions)
     } else {
-        Err("Dream LLM JSON missing 'actions' array or promote/merge/drop buckets".to_string())
+        Err(
+            "Dream LLM JSON missing 'actions' array or promote/merge/refine/drop buckets"
+                .to_string(),
+        )
     }
 }
 
@@ -682,6 +816,49 @@ fn apply_merge_to_doc(target_doc: &StoredDoc, merge: &MergeAction, now_iso: &str
     )
 }
 
+fn apply_refine_to_doc(target_doc: &StoredDoc, refine: &RefineAction, now_iso: &str) -> String {
+    let l0 = refine
+        .updated_l0
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&target_doc.l0)
+        .to_string();
+    let overview = refine
+        .updated_overview
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&target_doc.l1)
+        .to_string();
+    let details = refine
+        .updated_details
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&target_doc.l2)
+        .to_string();
+
+    let note = NoteInput {
+        domain: target_doc.domain.clone(),
+        category: target_doc.category.clone(),
+        title: target_doc.title.clone(),
+        l0,
+        overview,
+        details,
+        tags: target_doc.tags.clone(),
+        author: "dream".to_string(),
+    };
+
+    let rendered = render_memory_markdown(&target_doc.id, &note, now_iso);
+    let created_iso = format_iso_utc(target_doc.created_at_ms);
+    rendered.replacen(
+        &format!("created_at: {now_iso}"),
+        &format!("created_at: {created_iso}"),
+        1,
+    )
+}
+
 fn maybe_git_commit(
     data_dir: &Path,
     consolidated_count: usize,
@@ -760,9 +937,20 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
     }
     let inbox_scanned = inbox.len();
 
+    let now_ms = now_epoch_ms();
     let access_summaries = store.get_doc_access_summary(None)?;
-    let noisy_candidates =
+    let mut noisy_candidates =
         find_noisy_candidates(&data_dir, &access_summaries, opts.min_noise_exposes);
+    let stale_unused =
+        find_stale_unused_experiences(store, &data_dir, opts.unused_experience_days, now_ms)?;
+    if !stale_unused.is_empty() {
+        let seen_ids: HashSet<String> = noisy_candidates.iter().map(|c| c.id.clone()).collect();
+        for c in stale_unused {
+            if !seen_ids.contains(&c.id) {
+                noisy_candidates.push(c);
+            }
+        }
+    }
 
     // Zero-cost fast path: nothing in inbox and no noisy candidates.
     if inbox.is_empty() && noisy_candidates.is_empty() {
@@ -779,6 +967,7 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
             planned_actions: Vec::new(),
             promoted: 0,
             merged: 0,
+            refined: 0,
             dropped: 0,
             archived_noisy: 0,
             synced: false,
@@ -790,7 +979,8 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
 
     let planned_actions = if !inbox.is_empty() {
         let indices = collect_domain_indices(&data_dir);
-        let (system_prompt, user_prompt) = build_dream_prompts(&inbox, &indices);
+        let top_experiences = collect_top_experiences_for_inbox(store, &inbox);
+        let (system_prompt, user_prompt) = build_dream_prompts(&inbox, &indices, &top_experiences);
         let raw_response = client.complete_json(&system_prompt, &user_prompt)?;
         parse_dream_actions(&raw_response)?
     } else {
@@ -805,7 +995,7 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
         for act in &planned_actions {
             match act {
                 DreamAction::Promote(_) => planned_promote += 1,
-                DreamAction::Merge(_) => planned_merge += 1,
+                DreamAction::Merge(_) | DreamAction::Refine(_) => planned_merge += 1,
                 DreamAction::Drop(_) => planned_drop += 1,
             }
         }
@@ -830,6 +1020,7 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
             planned_actions,
             promoted: 0,
             merged: 0,
+            refined: 0,
             dropped: 0,
             archived_noisy: 0,
             synced: false,
@@ -841,10 +1032,11 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
 
     let mut promoted = 0usize;
     let mut merged = 0usize;
+    let mut refined = 0usize;
     let mut dropped = 0usize;
     let mut archived_noisy = 0usize;
     let mut warnings = Vec::new();
-    let now_iso = format_iso_utc(now_epoch_ms());
+    let now_iso = format_iso_utc(now_ms);
 
     for action in &planned_actions {
         match action {
@@ -938,6 +1130,58 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
                     }
                 }
             }
+            DreamAction::Refine(r) => {
+                if !is_safe_filename(&r.inbox_filename) {
+                    warnings.push(format!(
+                        "Skipped unsafe inbox filename: {}",
+                        r.inbox_filename
+                    ));
+                    continue;
+                }
+                let inbox_path = data_dir.join("inbox").join(&r.inbox_filename);
+                if !inbox_path.is_file() {
+                    warnings.push(format!(
+                        "Inbox file missing for refine: {}",
+                        r.inbox_filename
+                    ));
+                    continue;
+                }
+                match store.get_doc(&r.target_id)? {
+                    Some(target_doc) => {
+                        if !is_safe_relative_path(&target_doc.uri) {
+                            warnings.push(format!(
+                                "Unsafe target path for refine {}: {}",
+                                r.target_id, target_doc.uri
+                            ));
+                            continue;
+                        }
+                        let target_path = data_dir.join(&target_doc.uri);
+                        let (Some(parent), Some(fname)) = (
+                            target_path.parent(),
+                            target_path.file_name().and_then(|s| s.to_str()),
+                        ) else {
+                            warnings
+                                .push(format!("Invalid target path for refine {}", r.target_id));
+                            continue;
+                        };
+                        let updated_md = apply_refine_to_doc(&target_doc, r, &now_iso);
+                        atomic_write_file(parent, fname, &updated_md)?;
+                        if let Err(e) = archive_inbox_file(&data_dir, &r.inbox_filename) {
+                            warnings.push(format!(
+                                "Refined {} from {} but failed to archive inbox file: {e}",
+                                r.target_id, r.inbox_filename
+                            ));
+                        }
+                        refined += 1;
+                    }
+                    None => {
+                        warnings.push(format!(
+                            "Refine target '{}' not found for inbox file {}",
+                            r.target_id, r.inbox_filename
+                        ));
+                    }
+                }
+            }
             DreamAction::Drop(d) => match archive_inbox_file(&data_dir, &d.inbox_filename) {
                 Ok(_) => dropped += 1,
                 Err(e) => warnings.push(format!(
@@ -959,7 +1203,7 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
     }
 
     let _sync_report = store.sync()?;
-    let consolidated = promoted + merged + dropped;
+    let consolidated = promoted + merged + refined + dropped;
     let git_committed = match maybe_git_commit(&data_dir, consolidated, archived_noisy) {
         Ok(committed) => committed,
         Err(e) => {
@@ -974,7 +1218,7 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
         false,
         inbox_scanned,
         promoted,
-        merged,
+        merged + refined,
         dropped,
         archived_noisy,
         duration_ms,
@@ -991,6 +1235,7 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
         planned_actions,
         promoted,
         merged,
+        refined,
         dropped,
         archived_noisy,
         synced: true,
@@ -1031,6 +1276,10 @@ pub fn format_dream_human(report: &DreamReport) -> String {
                     "  [plan:merge]   {} -> {}\n",
                     m.inbox_filename, m.target_id
                 )),
+                DreamAction::Refine(r) => out.push_str(&format!(
+                    "  [plan:refine]  {} -> {} ({})\n",
+                    r.inbox_filename, r.target_id, r.reason
+                )),
                 DreamAction::Drop(d) => out.push_str(&format!(
                     "  [plan:drop]    {} -> .archive/inbox/ ({})\n",
                     d.inbox_filename, d.reason
@@ -1051,8 +1300,8 @@ pub fn format_dream_human(report: &DreamReport) -> String {
         }
     } else {
         out.push_str(&format!(
-            "  applied: promoted={}, merged={}, dropped={}, archived_noisy={}\n",
-            report.promoted, report.merged, report.dropped, report.archived_noisy
+            "  applied: promoted={}, merged={}, refined={}, dropped={}, archived_noisy={}\n",
+            report.promoted, report.merged, report.refined, report.dropped, report.archived_noisy
         ));
         out.push_str(&format!(
             "  synced: {} | git_committed: {}\n",
@@ -1228,8 +1477,8 @@ mod tests {
             .write_note(
                 &NoteInput {
                     domain: "global".into(),
-                    category: "note".into(),
-                    title: "Noisy Note".into(),
+                    category: "case".into(),
+                    title: "Noisy Case".into(),
                     l0: "Frequently exposed but never read.".into(),
                     overview: "Overview.".into(),
                     details: "Details.".into(),
@@ -1238,10 +1487,10 @@ mod tests {
                 },
                 true,
             )
-            .expect("write noisy note");
-        store.sync().expect("sync noisy note");
+            .expect("write noisy case");
+        store.sync().expect("sync noisy case");
 
-        for _ in 0..5 {
+        for _ in 0..DEFAULT_MIN_NOISE_EXPOSES {
             store
                 .record_exposure(std::slice::from_ref(&noisy_receipt.id))
                 .expect("record exposure");
@@ -1306,12 +1555,12 @@ mod tests {
             )
             .expect("write existing");
 
-        // Noisy normal note (should be archived)
+        // Noisy case note (should be archived)
         let noisy = store
             .write_note(
                 &NoteInput {
                     domain: "global".into(),
-                    category: "note".into(),
+                    category: "case".into(),
                     title: "Stale Chatter".into(),
                     l0: "Never opened.".into(),
                     overview: "Noise.".into(),
@@ -1323,7 +1572,7 @@ mod tests {
             )
             .expect("write noisy");
 
-        // Protected preference note (must NEVER be auto-archived even with high exposes & 0 reads)
+        // Protected preference & entity notes (must NEVER be auto-archived even with high exposes & 0 reads)
         let pref = store
             .write_note(
                 &NoteInput {
@@ -1339,12 +1588,27 @@ mod tests {
                 true,
             )
             .expect("write pref");
+        let entity = store
+            .write_note(
+                &NoteInput {
+                    domain: "global".into(),
+                    category: "entity".into(),
+                    title: "Core Service Entity".into(),
+                    l0: "Key infrastructure entity.".into(),
+                    overview: "Entity overview.".into(),
+                    details: "Never archive entities.".into(),
+                    tags: vec![],
+                    author: "test".into(),
+                },
+                true,
+            )
+            .expect("write entity");
 
         store.sync().expect("sync existing");
 
-        for _ in 0..6 {
+        for _ in 0..12 {
             store
-                .record_exposure(&[noisy.id.clone(), pref.id.clone()])
+                .record_exposure(&[noisy.id.clone(), pref.id.clone(), entity.id.clone()])
                 .expect("record exposures");
         }
 
@@ -1470,6 +1734,10 @@ mod tests {
             pref.path.exists(),
             "preference note must NEVER be auto-archived"
         );
+        assert!(
+            entity.path.exists(),
+            "entity note must NEVER be auto-archived"
+        );
 
         // Verify promoted doc exists in domains/ops/
         let ops_docs: Vec<_> = fs::read_dir(dir.path.join("domains/ops"))
@@ -1489,5 +1757,128 @@ mod tests {
         assert!(merged_doc
             .l2
             .contains("Added nightly consolidation context."));
+    }
+
+    #[test]
+    fn test_dream_refine_action_and_entity_protection() {
+        let dir = TempDirGuard::new("refine-entity");
+        let mut store = open_test_store(&dir.path);
+
+        let exp = store
+            .write_note(
+                &NoteInput {
+                    domain: "ops".into(),
+                    category: "experience".into(),
+                    title: "Deploy Checklist".into(),
+                    l0: "Old deploy advice.".into(),
+                    overview: "Old overview.".into(),
+                    details: "Old manual steps.".into(),
+                    tags: vec!["deploy".into()],
+                    author: "test".into(),
+                },
+                true,
+            )
+            .expect("write exp");
+
+        let entity = store
+            .write_note(
+                &NoteInput {
+                    domain: "ops".into(),
+                    category: "entity".into(),
+                    title: "Production Cluster".into(),
+                    l0: "Primary cluster metadata.".into(),
+                    overview: "Cluster overview.".into(),
+                    details: "Cluster details.".into(),
+                    tags: vec!["k8s".into()],
+                    author: "test".into(),
+                },
+                true,
+            )
+            .expect("write entity");
+
+        let arch = store
+            .write_note(
+                &NoteInput {
+                    domain: "ops".into(),
+                    category: "architecture".into(),
+                    title: "Storage Layout".into(),
+                    l0: "SQLite WAL + Markdown.".into(),
+                    overview: "Architecture overview.".into(),
+                    details: "Architecture details.".into(),
+                    tags: vec!["arch".into()],
+                    author: "test".into(),
+                },
+                true,
+            )
+            .expect("write arch");
+
+        store.sync().expect("sync initial");
+
+        // High exposures with 0 reads on entity, architecture, and experience must NOT trigger noisy archival.
+        for _ in 0..15 {
+            store
+                .record_exposure(&[entity.id.clone(), arch.id.clone(), exp.id.clone()])
+                .expect("record exposures");
+        }
+
+        let inbox_refine = store
+            .write_note(
+                &NoteInput {
+                    domain: "ops".into(),
+                    category: "experience".into(),
+                    title: "Updated Deploy Steps".into(),
+                    l0: "Use automated CI release.".into(),
+                    overview: "CI builds and tags automatically.".into(),
+                    details: "Push conventional commit to main.".into(),
+                    tags: vec!["deploy".into(), "ci".into()],
+                    author: "agent".into(),
+                },
+                false,
+            )
+            .expect("write inbox refine");
+
+        let mock_resp = json!({
+            "actions": [
+                {
+                    "action": "refine",
+                    "inbox_filename": inbox_refine.filename,
+                    "target_id": exp.id,
+                    "updated_l0": "Use automated CI release instead of manual deploys.",
+                    "updated_overview": "Push a Conventional Commit to main and let GitHub Actions tag and build.",
+                    "updated_details": "1. Run cargo test\n2. Push conventional commit\n3. Verify Actions release.",
+                    "reason": "Replaces outdated manual deploy steps in place"
+                }
+            ]
+        })
+        .to_string();
+
+        let parsed = parse_dream_actions(&mock_resp).expect("parse refine action");
+        assert_eq!(parsed.len(), 1);
+        assert!(matches!(&parsed[0], DreamAction::Refine(r) if r.target_id == exp.id));
+
+        let client = MockLlmClient::new(mock_resp);
+        let report =
+            run_dream_with_client(&mut store, &DreamOptions::default(), "mock-model", &client)
+                .expect("dream refine succeeds");
+
+        assert_eq!(report.refined, 1);
+        assert_eq!(report.promoted, 0);
+        assert_eq!(report.merged, 0);
+        assert_eq!(
+            report.archived_noisy, 0,
+            "entity, arch, and experience must be protected"
+        );
+        assert!(entity.path.exists());
+        assert!(arch.path.exists());
+        assert!(exp.path.exists());
+
+        let refined_doc = store.get_doc(&exp.id).unwrap().unwrap();
+        assert_eq!(
+            refined_doc.l0,
+            "Use automated CI release instead of manual deploys."
+        );
+        assert!(refined_doc.l1.contains("Conventional Commit"));
+        assert!(refined_doc.l2.contains("Verify Actions release."));
+        assert!(!refined_doc.l2.contains("Old manual steps."));
     }
 }

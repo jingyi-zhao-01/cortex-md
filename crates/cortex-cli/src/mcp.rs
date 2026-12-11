@@ -2,7 +2,7 @@ use std::io::{self, BufRead, ErrorKind, Write};
 
 use serde_json::{json, Value};
 
-use crate::backend::{ContextBackend, RecallParams, WriteParams};
+use crate::backend::{ContextBackend, HitsParams, RecallParams, WriteParams};
 use crate::VERSION;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,13 +89,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "context_index",
-            "description": "List a compact L0 index of stored context entries, optionally filtered by domain.",
+            "description": "List a compact L0 index of stored context entries (with subdirectories and hit counts), optionally filtered by domain or nested subpath (e.g. 'global/preferences' or 'domains/maintainance/entities').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "domain": {
                         "type": "string",
-                        "description": "Optional domain filter."
+                        "description": "Optional domain name or nested subpath scope (e.g. 'global', 'global/preferences', 'domains/maintainance/entities')."
                     }
                 }
             }
@@ -164,6 +164,32 @@ fn tool_definitions() -> Value {
                     "since_hours": {
                         "type": "number",
                         "description": "Optional lookback window in hours (omit for all-time)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "context_hits",
+            "description": "List document hit/read statistics (exposes, reads, CTR, last hit) ordered by top hits, or 0-hit unused documents ordered oldest first.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "description": "Optional category filter (e.g. 'experience', 'entity', 'preference', 'case')."
+                    },
+                    "domain": {
+                        "type": "string",
+                        "description": "Optional domain filter (e.g. 'global', 'maintainance')."
+                    },
+                    "unused": {
+                        "type": "boolean",
+                        "description": "If true, list only 0-hit documents ordered by oldest updated_at first (default: false)."
+                    },
+                    "top": {
+                        "type": "integer",
+                        "description": "Maximum number of documents to return (default: 30).",
+                        "minimum": 1
                     }
                 }
             }
@@ -252,6 +278,19 @@ fn dispatch_tool_call(backend: &dyn ContextBackend, params: &Value) -> Value {
         "context_audit" => {
             let since_hours = args.get("since_hours").and_then(|v| v.as_f64());
             match backend.audit(since_hours) {
+                Ok(val) => match serde_json::to_string_pretty(&val) {
+                    Ok(s) => tool_ok(s),
+                    Err(e) => tool_err(format!("Serialization error: {e}")),
+                },
+                Err(e) => tool_err(e),
+            }
+        }
+        "context_hits" => {
+            let parsed: HitsParams = match serde_json::from_value(args) {
+                Ok(p) => p,
+                Err(e) => return tool_err(format!("Invalid context_hits arguments: {e}")),
+            };
+            match backend.hits(parsed) {
                 Ok(val) => match serde_json::to_string_pretty(&val) {
                     Ok(s) => tool_ok(s),
                     Err(e) => tool_err(format!("Serialization error: {e}")),
@@ -515,14 +554,14 @@ mod tests {
         .unwrap();
         assert_eq!(ping["result"], json!({}));
 
-        // tools/list -> 6 tools
+        // tools/list -> 7 tools
         let list = handle_jsonrpc_value(
             &backend,
             &json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" }),
         )
         .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 7);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(
             names,
@@ -532,7 +571,8 @@ mod tests {
                 "context_index",
                 "context_write",
                 "context_stats",
-                "context_audit"
+                "context_audit",
+                "context_hits"
             ]
         );
     }
@@ -650,6 +690,26 @@ mod tests {
             serde_json::from_str(stats_resp["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(stats_val["total_entries"], 1);
+
+        // 6. context_hits
+        let hits_resp = handle_jsonrpc_value(
+            &backend,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 141,
+                "method": "tools/call",
+                "params": {
+                    "name": "context_hits",
+                    "arguments": { "domain": "infra", "top": 10 }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(hits_resp["result"]["isError"], false);
+        let hits_val: Value =
+            serde_json::from_str(hits_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(hits_val["count"], 1);
 
         // Unknown tool error
         let unknown_resp = handle_jsonrpc_value(
