@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.9.6] - 2026-12-12
+
+### Fixed
+- **eval**: probe pinned routing and require 20 valid Step 2 pairs
+
 ## [v0.9.5] - 2026-12-12
 
 ### Changed
