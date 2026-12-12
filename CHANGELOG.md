@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.10.1] - 2026-12-12
+
+### Changed
+- **eval**: compare offline retrieval gates against locked tasks and pilot ledger
+- **eval**: lock independent offline retrieval tasks and gate factors
+
 ## [v0.10.0] - 2026-12-12
 
 ### Added
