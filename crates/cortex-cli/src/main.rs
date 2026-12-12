@@ -84,6 +84,7 @@ fn run() -> Result<(), String> {
             max_tokens,
             limit,
             min_score,
+            max_tier,
             json,
             embed,
         } => {
@@ -95,6 +96,7 @@ fn run() -> Result<(), String> {
                 max_tokens,
                 limit,
                 min_score,
+                max_tier,
                 ..Default::default()
             })?;
             if json {

@@ -82,6 +82,18 @@ impl Tier {
             Tier::L2 => "l2",
         }
     }
+
+    pub fn parse_max_tier(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "uri" => Ok(Tier::Uri),
+            "l0" => Ok(Tier::L0),
+            "l1" => Ok(Tier::L1),
+            "l2" => Ok(Tier::L2),
+            other => Err(format!(
+                "Invalid max_tier '{other}': expected one of l0, l1, l2 (or uri)"
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,6 +116,7 @@ pub struct AssembleRequest<'a> {
     pub bm25_weight: f64,
     pub vector_weight: f64,
     pub category_ceilings: HashMap<String, Tier>,
+    pub max_tier: Option<Tier>,
     pub min_score: f64,
 }
 
@@ -318,7 +331,7 @@ pub fn rank_and_assemble(req: &AssembleRequest<'_>) -> AssembleOutput {
             l2: estimate_tokens(&doc.l2),
         });
 
-        let ceiling = req
+        let cat_ceiling = req
             .category_ceilings
             .get(&doc.category)
             .or_else(|| {
@@ -326,6 +339,12 @@ pub fn rank_and_assemble(req: &AssembleRequest<'_>) -> AssembleOutput {
                 req.category_ceilings.get(&lower)
             })
             .copied();
+        let ceiling = match (cat_ceiling, req.max_tier) {
+            (Some(c), Some(m)) => Some(c.min(m)),
+            (Some(c), None) => Some(c),
+            (None, Some(m)) => Some(m),
+            (None, None) => None,
+        };
 
         mckp_candidates.push(MckpCandidate {
             id: doc.id.clone(),
@@ -499,6 +518,7 @@ mod tests {
             bm25_weight: 1.0,
             vector_weight: 1.0,
             category_ceilings: ceilings,
+            max_tier: None,
             min_score: 0.0,
         };
 
@@ -569,6 +589,7 @@ mod tests {
             bm25_weight: 1.0,
             vector_weight: 1.0,
             category_ceilings: HashMap::new(),
+            max_tier: None,
             min_score: 0.35,
         });
         assert!(out_empty.items.is_empty());
@@ -619,6 +640,7 @@ mod tests {
             bm25_weight: 1.0,
             vector_weight: 1.0,
             category_ceilings: HashMap::new(),
+            max_tier: None,
             min_score: 0.35,
         });
         assert_eq!(out_mixed.filtered_below_min_score, 2);
@@ -648,9 +670,85 @@ mod tests {
             bm25_weight: 1.0,
             vector_weight: 1.0,
             category_ceilings: HashMap::new(),
+            max_tier: None,
             min_score: 0.35,
         });
         assert_eq!(out_bm25_only.items.len(), 2);
         assert_eq!(out_bm25_only.filtered_below_min_score, 0);
+    }
+
+    #[test]
+    fn max_tier_caps_disclosure_and_respects_budget() {
+        let now_ms = 1_750_000_000_000_i64;
+        let (bm25, vector, docs) = build_synthetic_corpus(8, now_ms);
+
+        // Generous budget that would normally allow L2 bodies, capped at L1.
+        let out_l1 = rank_and_assemble(&AssembleRequest {
+            bm25_hits: &bm25,
+            vector_hits: &vector,
+            docs_by_id: &docs,
+            current_domain: Some("cortex"),
+            related_domains: &[],
+            now_ms,
+            limit: 8,
+            max_tokens: 4_000,
+            lambda: 0.7,
+            rrf_k: 60.0,
+            bm25_weight: 1.0,
+            vector_weight: 1.0,
+            category_ceilings: HashMap::new(),
+            max_tier: Some(Tier::L1),
+            min_score: 0.0,
+        });
+        assert!(!out_l1.items.is_empty());
+        assert!(out_l1.stats.used_tokens <= 4_000);
+        assert!(out_l1.items.iter().all(|item| item.tier <= Tier::L1));
+        assert_eq!(out_l1.stats.tier_counts.get("l2").copied().unwrap_or(0), 0);
+
+        // Tight budget under max_tier=L1 must still strictly respect max_tokens.
+        let out_tight = rank_and_assemble(&AssembleRequest {
+            bm25_hits: &bm25,
+            vector_hits: &vector,
+            docs_by_id: &docs,
+            current_domain: Some("cortex"),
+            related_domains: &[],
+            now_ms,
+            limit: 8,
+            max_tokens: 180,
+            lambda: 0.7,
+            rrf_k: 60.0,
+            bm25_weight: 1.0,
+            vector_weight: 1.0,
+            category_ceilings: HashMap::new(),
+            max_tier: Some(Tier::L1),
+            min_score: 0.0,
+        });
+        assert!(out_tight.stats.used_tokens <= 180);
+        assert!(out_tight.items.iter().all(|item| item.tier <= Tier::L1));
+        assert_eq!(
+            out_tight.stats.tier_counts.get("l2").copied().unwrap_or(0),
+            0
+        );
+
+        // max_tier=L0 caps everything at L0 or lower.
+        let out_l0 = rank_and_assemble(&AssembleRequest {
+            bm25_hits: &bm25,
+            vector_hits: &vector,
+            docs_by_id: &docs,
+            current_domain: Some("cortex"),
+            related_domains: &[],
+            now_ms,
+            limit: 8,
+            max_tokens: 4_000,
+            lambda: 0.7,
+            rrf_k: 60.0,
+            bm25_weight: 1.0,
+            vector_weight: 1.0,
+            category_ceilings: HashMap::new(),
+            max_tier: Some(Tier::L0),
+            min_score: 0.0,
+        });
+        assert!(!out_l0.items.is_empty());
+        assert!(out_l0.items.iter().all(|item| item.tier <= Tier::L0));
     }
 }

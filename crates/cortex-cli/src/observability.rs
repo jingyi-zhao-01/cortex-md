@@ -58,6 +58,8 @@ pub struct RecallLogEvent<'a> {
     pub query: &'a str,
     pub bm25_ms: f64,
     pub vector_ms: f64,
+    pub vector_degraded: bool,
+    pub vector_fallback_reason: Option<&'a str>,
     pub algo_ms: f64,
     pub total_ms: f64,
     pub hits: usize,
@@ -155,6 +157,8 @@ impl LocalLogger {
             "query_preview": truncate_preview(ev.query, 80),
             "bm25_ms": round3(ev.bm25_ms),
             "vector_ms": round3(ev.vector_ms),
+            "vector_degraded": ev.vector_degraded,
+            "vector_fallback_reason": ev.vector_fallback_reason,
             "algo_ms": round3(ev.algo_ms),
             "total_ms": round3(ev.total_ms),
             "hits": ev.hits,
@@ -376,12 +380,28 @@ pub fn format_logs_human(events: &[Value]) -> String {
                     .get("query_preview")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                let degraded = ev
+                    .get("vector_degraded")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let degraded_str = if degraded {
+                    match ev.get("vector_fallback_reason").and_then(|v| v.as_str()) {
+                        Some(reason) if !reason.is_empty() => {
+                            format!(" vector_degraded=true({})", truncate_preview(reason, 48))
+                        }
+                        _ => " vector_degraded=true".to_string(),
+                    }
+                } else {
+                    String::new()
+                };
                 if filtered > 0 {
                     format!(
-                        "total={total:.3}ms hits={hits} filtered_low_score={filtered} tokens={used}/{max} q={q:?}"
+                        "total={total:.3}ms hits={hits} filtered_low_score={filtered} tokens={used}/{max}{degraded_str} q={q:?}"
                     )
                 } else {
-                    format!("total={total:.3}ms hits={hits} tokens={used}/{max} q={q:?}")
+                    format!(
+                        "total={total:.3}ms hits={hits} tokens={used}/{max}{degraded_str} q={q:?}"
+                    )
                 }
             }
             "read" => {
@@ -510,6 +530,8 @@ pub struct AuditReport {
     pub total_events: usize,
     pub event_counts: BTreeMap<String, usize>,
     pub recall_latency: LatencySummary,
+    pub vector_degraded_count: usize,
+    pub vector_degraded_rate: f64,
     pub token_budget: TokenBudgetSummary,
     pub memory_snr: MemorySnrReport,
     pub rss_kb: Option<u64>,
@@ -539,6 +561,7 @@ pub fn compute_audit(
     let mut totals_ms: Vec<f64> = Vec::new();
     let mut bm25_sum = 0.0f64;
     let mut vector_sum = 0.0f64;
+    let mut vector_degraded_count = 0usize;
     let mut algo_sum = 0.0f64;
     let mut used_tokens_vec: Vec<f64> = Vec::new();
     let mut tier_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -576,6 +599,13 @@ pub fn compute_audit(
             }
             bm25_sum += ev.get("bm25_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
             vector_sum += ev.get("vector_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            if ev
+                .get("vector_degraded")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                vector_degraded_count += 1;
+            }
             algo_sum += ev.get("algo_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
             if let Some(u) = ev.get("used_tokens").and_then(|v| v.as_f64()) {
                 used_tokens_vec.push(u);
@@ -666,11 +696,19 @@ pub fn compute_audit(
         0.0
     };
 
+    let vector_degraded_rate = if samples > 0 {
+        round3(vector_degraded_count as f64 / samples as f64)
+    } else {
+        0.0
+    };
+
     Ok(AuditReport {
         since_hours,
         total_events,
         event_counts,
         recall_latency,
+        vector_degraded_count,
+        vector_degraded_rate,
         token_budget,
         memory_snr: MemorySnrReport {
             tracked_docs: access_summaries.len(),
@@ -708,6 +746,11 @@ pub fn format_audit_human(report: &AuditReport) -> String {
         report.recall_latency.avg_bm25_ms,
         report.recall_latency.avg_vector_ms,
         report.recall_latency.avg_algo_ms
+    ));
+    out.push_str(&format!(
+        "Vector Degradation: count={} rate={:.1}%\n",
+        report.vector_degraded_count,
+        report.vector_degraded_rate * 100.0
     ));
     out.push_str(&format!(
         "Token Budget: avg={:.1} P95={:.1} | tiers={:?}\n",

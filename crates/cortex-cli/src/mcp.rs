@@ -65,6 +65,11 @@ fn tool_definitions() -> Value {
                         "minimum": 0.0,
                         "maximum": 1.0
                     },
+                    "max_tier": {
+                        "type": "string",
+                        "enum": ["uri", "l0", "l1", "l2"],
+                        "description": "Optional maximum disclosure tier cap ('l0', 'l1', or 'l2'; default: 'l2' or config.json recall.max_tier)."
+                    },
                     "record_exposure": {
                         "type": "boolean",
                         "description": "Whether to record exposure for utility tracking (default: true)."
@@ -157,7 +162,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "context_audit",
-            "description": "Return local observability audit report: recall latency P50/P95/P99, token budget stats, Memory SNR/CTR (top valuable & noisy memories), and RSS/VmHWM.",
+            "description": "Return local observability audit report: recall latency P50/P95/P99, vector degradation count/rate, token budget stats, Memory SNR/CTR (top valuable & noisy memories), and RSS/VmHWM.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

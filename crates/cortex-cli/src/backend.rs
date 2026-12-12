@@ -86,6 +86,8 @@ pub struct RecallParams {
     pub lambda: f64,
     #[serde(default)]
     pub min_score: Option<f64>,
+    #[serde(default)]
+    pub max_tier: Option<String>,
     #[serde(default = "default_record_exposure")]
     pub record_exposure: bool,
 }
@@ -103,6 +105,7 @@ impl Default for RecallParams {
             limit: default_limit(),
             lambda: default_lambda(),
             min_score: None,
+            max_tier: None,
             record_exposure: default_record_exposure(),
         }
     }
@@ -418,6 +421,21 @@ impl ContextBackend for MockBackend {
         scored.sort_by(|a, b| b.2.total_cmp(&a.2));
         scored.truncate(limit);
 
+        let max_tier_rank: u8 = match params.max_tier.as_deref() {
+            None => 4,
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "uri" => 1,
+                "l0" => 2,
+                "l1" => 3,
+                "l2" => 4,
+                other => {
+                    return Err(format!(
+                        "Invalid max_tier '{other}': expected one of l0, l1, l2 (or uri)"
+                    ));
+                }
+            },
+        };
+
         let mut items = Vec::new();
         let mut used_tokens = 0usize;
 
@@ -431,11 +449,11 @@ impl ContextBackend for MockBackend {
             let l1_tok = Self::estimate_tokens(&l1);
             let l0_tok = Self::estimate_tokens(&l0);
 
-            let (tier, text, tokens) = if used_tokens + l2_tok <= max_tokens {
+            let (tier, text, tokens) = if max_tier_rank >= 4 && used_tokens + l2_tok <= max_tokens {
                 ("L2".to_string(), l2, l2_tok)
-            } else if used_tokens + l1_tok <= max_tokens {
+            } else if max_tier_rank >= 3 && used_tokens + l1_tok <= max_tokens {
                 ("L1".to_string(), l1, l1_tok)
-            } else if used_tokens + l0_tok <= max_tokens {
+            } else if max_tier_rank >= 2 && used_tokens + l0_tok <= max_tokens {
                 ("L0".to_string(), l0, l0_tok)
             } else {
                 let uri_tok = Self::estimate_tokens(&entry.uri);

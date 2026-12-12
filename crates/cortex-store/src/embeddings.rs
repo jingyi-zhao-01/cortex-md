@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 pub const DEFAULT_OPENROUTER_MODEL: &str = "qwen/qwen3-embedding-8b";
@@ -18,6 +18,19 @@ pub trait Embedder: Send + Sync {
     fn name(&self) -> &str;
     fn dims(&self) -> usize;
     fn embed(&self, text: &str) -> Vec<f32>;
+
+    /// Whether this embedder makes remote network calls (used to guard latency-sensitive
+    /// recalls with a hard wall-clock timeout).
+    fn is_remote(&self) -> bool {
+        false
+    }
+
+    /// Embeds a single recall query within an optional timeout, returning `Err(reason)` on
+    /// timeout or remote HTTP/network failure so callers can gracefully degrade to BM25.
+    fn try_embed_query(&self, text: &str, timeout: Option<Duration>) -> Result<Vec<f32>, String> {
+        let _ = timeout;
+        Ok(self.embed(text))
+    }
 
     fn embed_batch(&self, texts: &[String]) -> Vec<Vec<f32>> {
         texts.iter().map(|t| self.embed(t)).collect()
@@ -321,10 +334,22 @@ impl OpenAiCompatEmbedder {
         inputs: &[String],
         include_dimensions: bool,
     ) -> Result<Vec<Vec<f32>>, RemoteBatchError> {
+        self.send_batch_request_with_timeout(inputs, include_dimensions, None)
+    }
+
+    fn send_batch_request_with_timeout(
+        &self,
+        inputs: &[String],
+        include_dimensions: bool,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<Vec<f32>>, RemoteBatchError> {
         let mut req = self
             .agent
             .post(&self.endpoint)
             .set("Content-Type", "application/json");
+        if let Some(dur) = timeout {
+            req = req.timeout(dur);
+        }
         if let Some(ref key) = self.api_key {
             req = req.set("Authorization", &format!("Bearer {key}"));
         }
@@ -505,6 +530,50 @@ impl Embedder for OpenAiCompatEmbedder {
 
     fn preferred_batch_size(&self) -> usize {
         self.batch_size
+    }
+
+    fn is_remote(&self) -> bool {
+        true
+    }
+
+    fn try_embed_query(&self, text: &str, timeout: Option<Duration>) -> Result<Vec<f32>, String> {
+        let inputs = [truncate_embed_input(text, self.max_chars)];
+        let include_dims = self.send_dimensions_param.load(Ordering::Relaxed);
+        let started = Instant::now();
+
+        let res = match self.send_batch_request_with_timeout(&inputs, include_dims, timeout) {
+            Ok(vecs) => Ok(vecs),
+            Err(RemoteBatchError::DimensionsUnsupported) => {
+                self.send_dimensions_param.store(false, Ordering::Relaxed);
+                let remaining = timeout.map(|t| t.saturating_sub(started.elapsed()));
+                if let Some(rem) = remaining {
+                    if rem.is_zero() {
+                        return Err(format!(
+                            "timeout after {}ms",
+                            timeout.unwrap_or_default().as_millis()
+                        ));
+                    }
+                }
+                self.send_batch_request_with_timeout(&inputs, false, remaining)
+            }
+            Err(e) => Err(e),
+        };
+
+        match res {
+            Ok(vecs) => vecs
+                .into_iter()
+                .next()
+                .ok_or_else(|| "empty embedding response".to_string()),
+            Err(RemoteBatchError::Retryable(msg)) | Err(RemoteBatchError::Fatal(msg)) => {
+                self.log_warning(&format!(
+                    "recall vector embedding degraded ({msg}); falling back to BM25"
+                ));
+                Err(msg)
+            }
+            Err(RemoteBatchError::DimensionsUnsupported) => {
+                Err("remote embedding rejected dimensions parameter".to_string())
+            }
+        }
     }
 
     fn embed(&self, text: &str) -> Vec<f32> {

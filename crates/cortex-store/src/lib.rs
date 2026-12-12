@@ -5,7 +5,7 @@ pub mod markdown;
 pub mod tokenizer;
 
 use crate::db::{ContextDb, DB_UPSERT_CHUNK_SIZE};
-use crate::embeddings::{create_embedder_for_dir, create_embedder_with_override, Embedder};
+use crate::embeddings::{create_embedder_for_dir, create_embedder_with_override};
 use crate::inbox::{
     atomic_write_file, list_inbox_notes, promote_inbox_note, write_direct_note, write_inbox_note,
     WriteReceipt,
@@ -17,12 +17,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use crate::embeddings::{
     cosine_similarity, create_embedder_from_env, decode_f32_le, encode_f32_le, l2_normalize,
-    load_store_config, EmbedConfig, LocalHashEmbedder, OpenAiCompatEmbedder, OpenAiCompatOptions,
-    StoreConfig,
+    load_store_config, EmbedConfig, Embedder, LocalHashEmbedder, OpenAiCompatEmbedder,
+    OpenAiCompatOptions, StoreConfig,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,7 +261,7 @@ pub struct ContextStore {
     data_dir: PathBuf,
     db_path: PathBuf,
     db: ContextDb,
-    embedder: Box<dyn Embedder>,
+    embedder: Arc<dyn Embedder>,
 }
 
 impl ContextStore {
@@ -289,7 +291,7 @@ impl ContextStore {
             data_dir,
             db_path,
             db,
-            embedder,
+            embedder: Arc::from(embedder),
         })
     }
 
@@ -599,6 +601,41 @@ impl ContextStore {
         domain: Option<&str>,
     ) -> Result<Vec<SearchHit>, String> {
         let qvec = self.embedder.embed(query);
+        self.db.search_vector(&qvec, limit, domain)
+    }
+
+    /// Runs vector retrieval with a hard wall-clock timeout for remote embedders.
+    /// Returns `Err(reason)` on timeout or remote HTTP/network failure instead of
+    /// silently falling back to an incompatible local hash vector.
+    pub fn search_vector_with_timeout(
+        &self,
+        query: &str,
+        limit: usize,
+        domain: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<SearchHit>, String> {
+        let qvec = match (timeout, self.embedder.is_remote()) {
+            (Some(dur), true) => {
+                let embedder = Arc::clone(&self.embedder);
+                let query_owned = query.to_string();
+                let (tx, rx) = mpsc::channel();
+                thread::spawn(move || {
+                    let res = embedder.try_embed_query(&query_owned, Some(dur));
+                    let _ = tx.send(res);
+                });
+                match rx.recv_timeout(dur) {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(e)) => return Err(e),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        return Err(format!("timeout after {}ms", dur.as_millis()));
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err("embedding worker thread disconnected".to_string());
+                    }
+                }
+            }
+            (t, _) => self.embedder.try_embed_query(query, t)?,
+        };
         self.db.search_vector(&qvec, limit, domain)
     }
 

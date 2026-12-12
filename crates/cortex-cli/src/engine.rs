@@ -1,15 +1,18 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cortex_algo::{
     rank_and_assemble, resolve_domain, AccessEvent, AccessEventType, AliasesConfig,
-    AssembleRequest, CandidateDoc, DomainContext, RankedHit, TierTokens,
+    AssembleRequest, CandidateDoc, DomainContext, RankedHit, Tier, TierTokens,
 };
 use cortex_store::markdown::{format_iso_utc, NoteInput};
-use cortex_store::{AccessKind, ContextStore, DocHitStats, HitStatsQuery, SearchHit, StoredDoc};
+use cortex_store::{
+    AccessKind, ContextStore, DocHitStats, Embedder, HitStatsQuery, SearchHit, StoredDoc,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -20,10 +23,46 @@ use crate::backend::{
 use crate::observability::{compute_audit, now_epoch_ms, AuditReport, LocalLogger, RecallLogEvent};
 use crate::{read_process_rss_kb, read_process_vm_hwm_kb};
 
+pub const DEFAULT_VECTOR_TIMEOUT_MS: u64 = 900;
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RecallFileConfig {
     #[serde(default)]
     pub min_score: Option<f64>,
+    #[serde(default)]
+    pub vector_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub max_tier: Option<String>,
+}
+
+fn resolve_vector_timeout_ms(file_cfg: &RecallFileConfig) -> u64 {
+    if let Ok(raw) = env::var("CORTEX_MD_VECTOR_TIMEOUT_MS") {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            return ms;
+        }
+    }
+    file_cfg
+        .vector_timeout_ms
+        .unwrap_or(DEFAULT_VECTOR_TIMEOUT_MS)
+}
+
+fn resolve_max_tier(param: Option<&str>, file_cfg: &RecallFileConfig) -> Result<Tier, String> {
+    if let Some(raw) = param {
+        if !raw.trim().is_empty() {
+            return Tier::parse_max_tier(raw);
+        }
+    }
+    if let Ok(raw) = env::var("CORTEX_MD_MAX_TIER") {
+        if !raw.trim().is_empty() {
+            return Tier::parse_max_tier(&raw);
+        }
+    }
+    if let Some(ref raw) = file_cfg.max_tier {
+        if !raw.trim().is_empty() {
+            return Ok(Tier::parse_max_tier(raw).unwrap_or(Tier::L2));
+        }
+    }
+    Ok(Tier::L2)
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -72,6 +111,22 @@ impl EngineBackend {
     ) -> Result<Self, String> {
         let data_dir = data_dir.as_ref().to_path_buf();
         let store = ContextStore::open_with_embed_override(&data_dir, embed_provider)?;
+        let logger = LocalLogger::new(&data_dir);
+        Ok(Self {
+            data_dir,
+            source: source.into(),
+            store: Mutex::new(store),
+            logger,
+        })
+    }
+
+    pub fn open_with_embedder(
+        data_dir: impl AsRef<Path>,
+        source: impl Into<String>,
+        embedder: Box<dyn Embedder>,
+    ) -> Result<Self, String> {
+        let data_dir = data_dir.as_ref().to_path_buf();
+        let store = ContextStore::open_with_embedder(&data_dir, embedder)?;
         let logger = LocalLogger::new(&data_dir);
         Ok(Self {
             data_dir,
@@ -266,8 +321,22 @@ impl ContextBackend for EngineBackend {
     fn recall(&self, params: RecallParams) -> Result<RecallResponse, String> {
         let total_started = Instant::now();
         let candidate_pool = (params.limit.max(8) * 6).clamp(32, 200);
+        let recall_cfg = load_recall_config(&self.data_dir);
+        let effective_max_tier = resolve_max_tier(params.max_tier.as_deref(), &recall_cfg)?;
+        let vector_timeout_ms = resolve_vector_timeout_ms(&recall_cfg);
+        let vector_timeout =
+            (vector_timeout_ms > 0).then(|| Duration::from_millis(vector_timeout_ms));
 
-        let (aliases_val, bm25_hits, bm25_ms, vector_hits, vector_ms, docs) = {
+        let (
+            aliases_val,
+            bm25_hits,
+            bm25_ms,
+            vector_hits,
+            vector_ms,
+            vector_degraded,
+            vector_fallback_reason,
+            docs,
+        ) = {
             let store = self
                 .store
                 .lock()
@@ -286,12 +355,11 @@ impl ContextBackend for EngineBackend {
             let bm25_ms = t_bm25.elapsed().as_secs_f64() * 1000.0;
 
             let t_vec = Instant::now();
-            let vector_raw = match store.search_vector(&params.query, candidate_pool, None) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.logger.log_error("recall.vector", &e);
-                    return Err(e);
-                }
+            let (vector_raw, vector_degraded, vector_fallback_reason) = match store
+                .search_vector_with_timeout(&params.query, candidate_pool, None, vector_timeout)
+            {
+                Ok(v) => (v, false, None),
+                Err(reason) => (Vec::new(), true, Some(reason)),
             };
             let vector_ms = t_vec.elapsed().as_secs_f64() * 1000.0;
 
@@ -322,6 +390,8 @@ impl ContextBackend for EngineBackend {
                 bm25_ms,
                 map_search_hits(vector_raw),
                 vector_ms,
+                vector_degraded,
+                vector_fallback_reason,
                 docs,
             )
         };
@@ -347,7 +417,7 @@ impl ContextBackend for EngineBackend {
 
         let effective_min_score = params
             .min_score
-            .or_else(|| load_recall_config(&self.data_dir).min_score)
+            .or(recall_cfg.min_score)
             .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(0.0);
 
@@ -365,6 +435,7 @@ impl ContextBackend for EngineBackend {
             bm25_weight: 1.0,
             vector_weight: 1.0,
             category_ceilings: HashMap::new(),
+            max_tier: Some(effective_max_tier),
             min_score: effective_min_score,
         });
         let algo_ms = t_algo.elapsed().as_secs_f64() * 1000.0;
@@ -414,6 +485,8 @@ impl ContextBackend for EngineBackend {
             query: &params.query,
             bm25_ms,
             vector_ms,
+            vector_degraded,
+            vector_fallback_reason: vector_fallback_reason.as_deref(),
             algo_ms,
             total_ms,
             hits: items.len(),
@@ -430,6 +503,7 @@ impl ContextBackend for EngineBackend {
             stats: json!({
                 "used_tokens": assembled.stats.used_tokens,
                 "max_tokens": assembled.stats.max_tokens,
+                "max_tier": effective_max_tier.as_str(),
                 "total_utility": assembled.stats.total_utility,
                 "tier_counts": tier_counts,
                 "skipped_count": assembled.stats.skipped_count,
@@ -438,6 +512,9 @@ impl ContextBackend for EngineBackend {
                 "solver": assembled.stats.solver,
                 "bm25_ms": bm25_ms,
                 "vector_ms": vector_ms,
+                "vector_timeout_ms": vector_timeout_ms,
+                "vector_degraded": vector_degraded,
+                "vector_fallback_reason": vector_fallback_reason,
                 "algo_ms": algo_ms,
                 "total_ms": total_ms,
                 "domain_source": resolved.source,
@@ -575,6 +652,8 @@ impl ContextBackend for EngineBackend {
                 "total_events": a.total_events,
                 "recall_p50_ms": a.recall_latency.p50_ms,
                 "recall_p95_ms": a.recall_latency.p95_ms,
+                "vector_degraded_count": a.vector_degraded_count,
+                "vector_degraded_rate": a.vector_degraded_rate,
                 "overall_ctr": a.memory_snr.overall_ctr,
                 "noisy_memories_count": a.memory_snr.noisy_memories.len(),
             })),

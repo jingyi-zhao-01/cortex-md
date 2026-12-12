@@ -42,6 +42,7 @@ pub enum Command {
         max_tokens: usize,
         limit: usize,
         min_score: Option<f64>,
+        max_tier: Option<String>,
         json: bool,
         embed: Option<String>,
     },
@@ -145,7 +146,7 @@ USAGE:\n\
 COMMANDS:\n\
   init      [--dir <path>]\n\
   sync      [--dir <path>] [--embed <openrouter|local>]\n\
-  recall    <query> [--dir <path>] [--domain <d>] [--max-tokens <n>] [--limit <n>] [--min-score <f64>] [--embed <openrouter|local>] [--json]\n\
+  recall    <query> [--dir <path>] [--domain <d>] [--max-tokens <n>] [--limit <n>] [--min-score <f64>] [--max-tier <l0|l1|l2>] [--embed <openrouter|local>] [--json]\n\
   read      <id> [--dir <path>] [--json]\n\
   index     [--dir <path>] [--domain <d>]\n\
   write     --title <t> --l0 <summary> [--dir <path>] [--domain <d>] [--category <c>]\n\
@@ -171,6 +172,8 @@ ENVIRONMENT:\n\
   CORTEX_MD_EMBED_PROVIDER  Embedding provider preset: openrouter | local\n\
   CORTEX_MD_EMBED_MODEL     Embedding model (default: qwen/qwen3-embedding-8b on OpenRouter)\n\
   CORTEX_MD_EMBED_DIMS      Matryoshka dimensions (default: 512 on OpenRouter; 0 for native)\n\
+  CORTEX_MD_VECTOR_TIMEOUT_MS Hard timeout in ms for remote vector recall before BM25 fallback (default: 900)\n\
+  CORTEX_MD_MAX_TIER        Default recall disclosure cap: l0 | l1 | l2 (default: l2)\n\
   OPENROUTER_API_KEY        API key used when OpenRouter embeddings or dream LLM are enabled\n\
   CORTEX_MD_LLM_URL         Override chat completions URL for `cortex-md dream`\n\
   CORTEX_MD_LLM_MODEL       Override LLM model for `cortex-md dream` (default: deepseek/deepseek-v4-flash)\n\
@@ -306,6 +309,7 @@ where
             let mut max_tokens = 2000usize;
             let mut limit = 8usize;
             let mut min_score = None;
+            let mut max_tier = None;
             let mut json = false;
             let mut embed = None;
             let mut i = 0;
@@ -324,6 +328,11 @@ where
                     "--min-score" => {
                         let v = next_value(rest, &mut i, "--min-score")?;
                         min_score = Some(parse_f64(&v, "--min-score")?);
+                    }
+                    "--max-tier" => {
+                        let v = next_value(rest, &mut i, "--max-tier")?;
+                        let tier = cortex_algo::Tier::parse_max_tier(&v)?;
+                        max_tier = Some(tier.as_str().to_string());
                     }
                     "--embed" => embed = Some(next_value(rest, &mut i, "--embed")?),
                     "--json" => json = true,
@@ -344,6 +353,7 @@ where
                 max_tokens,
                 limit,
                 min_score,
+                max_tier,
                 json,
                 embed,
             })
@@ -847,6 +857,8 @@ mod tests {
                 "5",
                 "--min-score",
                 "0.35",
+                "--max-tier",
+                "l1",
                 "--embed",
                 "local",
                 "--json"
@@ -859,6 +871,7 @@ mod tests {
                 max_tokens: 1200,
                 limit: 5,
                 min_score: Some(0.35),
+                max_tier: Some("l1".into()),
                 json: true,
                 embed: Some("local".into()),
             }

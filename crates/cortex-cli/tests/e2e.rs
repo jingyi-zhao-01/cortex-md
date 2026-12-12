@@ -803,3 +803,230 @@ fn e2e_min_score_relevance_gate_and_config_override() {
         .unwrap_or(0)
         >= 1));
 }
+
+struct SlowRemoteEmbedder {
+    sleep_ms: u64,
+    fallback: cortex_store::LocalHashEmbedder,
+}
+
+impl cortex_store::Embedder for SlowRemoteEmbedder {
+    fn name(&self) -> &str {
+        "mock-slow-remote"
+    }
+
+    fn dims(&self) -> usize {
+        self.fallback.dims()
+    }
+
+    fn is_remote(&self) -> bool {
+        true
+    }
+
+    fn embed(&self, text: &str) -> Vec<f32> {
+        self.fallback.embed(text)
+    }
+
+    fn try_embed_query(&self, text: &str, _timeout: Option<Duration>) -> Result<Vec<f32>, String> {
+        thread::sleep(Duration::from_millis(self.sleep_ms));
+        Ok(self.fallback.embed(text))
+    }
+}
+
+struct FailingRemoteEmbedder {
+    fallback: cortex_store::LocalHashEmbedder,
+}
+
+impl cortex_store::Embedder for FailingRemoteEmbedder {
+    fn name(&self) -> &str {
+        "mock-failing-remote"
+    }
+
+    fn dims(&self) -> usize {
+        self.fallback.dims()
+    }
+
+    fn is_remote(&self) -> bool {
+        true
+    }
+
+    fn embed(&self, text: &str) -> Vec<f32> {
+        self.fallback.embed(text)
+    }
+
+    fn try_embed_query(&self, _text: &str, _timeout: Option<Duration>) -> Result<Vec<f32>, String> {
+        Err("HTTP 503: upstream embedding unavailable".to_string())
+    }
+}
+
+#[test]
+fn test_vector_timeout_and_error_degrade_cleanly_to_bm25_with_telemetry() {
+    let tmp = TempDir::new("vec-degrade");
+    fs::write(
+        tmp.path.join("config.json"),
+        r#"{"recall":{"vector_timeout_ms":50}}"#,
+    )
+    .unwrap();
+
+    // 1. Slow remote embedder exceeds 50ms hard timeout -> degrades to BM25 cleanly.
+    let slow_backend = EngineBackend::open_with_embedder(
+        &tmp.path,
+        "test",
+        Box::new(SlowRemoteEmbedder {
+            sleep_ms: 400,
+            fallback: cortex_store::LocalHashEmbedder::new(64),
+        }),
+    )
+    .unwrap();
+    slow_backend.init().unwrap();
+    slow_backend
+        .write(WriteParams {
+            domain: "infra".into(),
+            category: "experience".into(),
+            title: "Vector Timeout Fallback Guide".into(),
+            l0: "Graceful BM25 fallback keeps recall fast when embeddings stall.".into(),
+            overview: "Uses a 900ms hard timeout on remote embedding calls.".into(),
+            details: "Full details about timeout degradation and audit metrics.".into(),
+            tags: vec!["bm25".into(), "timeout".into()],
+            direct: true,
+            author: "tester".into(),
+        })
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    let resp = slow_backend
+        .recall(RecallParams {
+            query: "Vector Timeout Fallback BM25".into(),
+            domain: Some("infra".into()),
+            min_score: Some(0.5),
+            ..Default::default()
+        })
+        .expect("recall must succeed via BM25 fallback on vector timeout");
+    let elapsed_ms = started.elapsed().as_millis();
+    assert!(
+        elapsed_ms < 300,
+        "expected hard timeout ~50ms, but recall took {elapsed_ms}ms"
+    );
+    assert!(
+        !resp.items.is_empty(),
+        "BM25 fallback should still return matching doc"
+    );
+    assert_eq!(resp.items[0].title, "Vector Timeout Fallback Guide");
+    assert_eq!(resp.stats["vector_degraded"], serde_json::json!(true));
+    assert!(resp.stats["vector_fallback_reason"]
+        .as_str()
+        .unwrap_or("")
+        .contains("timeout"));
+
+    // 2. Remote HTTP 503 error also degrades cleanly to BM25.
+    let err_backend = EngineBackend::open_with_embedder(
+        &tmp.path,
+        "test",
+        Box::new(FailingRemoteEmbedder {
+            fallback: cortex_store::LocalHashEmbedder::new(64),
+        }),
+    )
+    .unwrap();
+    let err_resp = err_backend
+        .recall(RecallParams {
+            query: "Vector Timeout Fallback BM25".into(),
+            domain: Some("infra".into()),
+            ..Default::default()
+        })
+        .expect("recall must succeed via BM25 fallback on HTTP 503");
+    assert!(!err_resp.items.is_empty());
+    assert_eq!(err_resp.stats["vector_degraded"], serde_json::json!(true));
+    assert!(err_resp.stats["vector_fallback_reason"]
+        .as_str()
+        .unwrap_or("")
+        .contains("HTTP 503"));
+
+    // 3. Normal local embedder recall is NOT degraded.
+    let ok_backend = EngineBackend::open_with_embedder(
+        &tmp.path,
+        "test",
+        Box::new(cortex_store::LocalHashEmbedder::new(64)),
+    )
+    .unwrap();
+    let ok_resp = ok_backend
+        .recall(RecallParams {
+            query: "Vector Timeout Fallback BM25".into(),
+            domain: Some("infra".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(ok_resp.stats["vector_degraded"], serde_json::json!(false));
+    assert!(ok_resp.stats["vector_fallback_reason"].is_null());
+
+    // 4. Audit report exposes vector_degraded_count=2 and rate=2/3 (~0.667).
+    let audit = ok_backend.audit_report(None).unwrap();
+    assert_eq!(audit.recall_latency.samples, 3);
+    assert_eq!(audit.vector_degraded_count, 2);
+    assert!((audit.vector_degraded_rate - 0.667).abs() < 0.01);
+}
+
+#[test]
+fn test_max_tier_l1_never_emits_l2_and_respects_max_tokens() {
+    let tmp = TempDir::new("max-tier");
+    let backend = EngineBackend::open_with_options(&tmp.path, "test", Some("local")).unwrap();
+    backend.init().unwrap();
+
+    for i in 0..4 {
+        backend
+            .write(WriteParams {
+                domain: "ops".into(),
+                category: "experience".into(),
+                title: format!("Disclosure Cap Note {i}"),
+                l0: format!("Short L0 summary for disclosure cap topic {i}."),
+                overview: format!(
+                    "Concise L1 overview for disclosure cap topic {i} explaining key points."
+                ),
+                details: format!(
+                    "SECRET_L2_BODY_MARKER_{i}: {}",
+                    "Very detailed L2 body paragraph that must not be emitted when max_tier is l1. "
+                        .repeat(12)
+                ),
+                tags: vec!["disclosure".into(), "tier".into()],
+                direct: true,
+                author: "tester".into(),
+            })
+            .unwrap();
+    }
+
+    // With generous max_tokens=4000 and max_tier=l1, L2 must never be emitted.
+    let resp = backend
+        .recall(RecallParams {
+            query: "disclosure cap topic".into(),
+            domain: Some("ops".into()),
+            max_tokens: 4000,
+            limit: 8,
+            max_tier: Some("l1".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!resp.items.is_empty());
+    assert_eq!(resp.stats["max_tier"], serde_json::json!("l1"));
+    assert!(resp.stats["used_tokens"].as_u64().unwrap_or(u64::MAX) <= 4000);
+    for item in &resp.items {
+        assert_ne!(item.tier, "l2", "max_tier=l1 must never emit l2");
+        assert!(
+            !item.text.contains("SECRET_L2_BODY_MARKER"),
+            "L2 body leaked into {} item: {}",
+            item.tier,
+            item.text
+        );
+    }
+
+    // Tight token budget with max_tier=l1 respects max_tokens too.
+    let tight = backend
+        .recall(RecallParams {
+            query: "disclosure cap topic".into(),
+            domain: Some("ops".into()),
+            max_tokens: 120,
+            limit: 8,
+            max_tier: Some("l1".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(tight.stats["used_tokens"].as_u64().unwrap_or(u64::MAX) <= 120);
+    assert!(tight.items.iter().all(|i| i.tier != "l2"));
+}
