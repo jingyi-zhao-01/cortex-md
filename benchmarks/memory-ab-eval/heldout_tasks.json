@@ -1,0 +1,265 @@
+{
+  "snapshot": "9ffbe7ab5e6def70fe8b36809f3bbd0f5fd9b13b",
+  "as_of_ts": "2026-12-11T12:45:00Z",
+  "minScore": 0.35,
+  "limit": 4,
+  "budget": 600,
+  "maxTier": "l1",
+  "topK": 48,
+  "f1": "exact cosine for missing BM25 top-48 IDs at gate only",
+  "f2PureFloor": 0.42,
+  "crossRecall": "target ID present in final formatted text",
+  "tasks": [
+    {
+      "id": "standard-1",
+      "group": "standard",
+      "fixed_domain": "maintainance",
+      "prompt": "Which commands feed the three Quickshell ii top bar pending update counts in Updates.qml?",
+      "memory_needed": true,
+      "target": "domains/maintainance/entities/arch-hyprland/quickshell-ii-update-counter",
+      "rubric_anchors": [
+        {
+          "id": "answer",
+          "required_terms": [
+            "checkupdates",
+            "yay -Qua",
+            "npm -g outdated"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "standard-2",
+      "group": "standard",
+      "fixed_domain": "maintainance",
+      "prompt": "For fcitx5-rime on our Hyprland Wayland desktop, what default schema and candidate page size were set in default.custom.yaml?",
+      "memory_needed": true,
+      "target": "domains/maintainance/entities/arch-hyprland/fcitx5-rime-ice",
+      "rubric_anchors": [
+        {
+          "id": "answer",
+          "required_terms": [
+            "rime_ice",
+            "page_size = 7"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "standard-3",
+      "group": "standard",
+      "fixed_domain": "strategy-tester",
+      "prompt": "JIN-64 样本积累记录中，十二月九日究竟哪个标的的什么字段导致质量门禁失败？",
+      "memory_needed": true,
+      "target": "domains/strategy-tester/entities/trading-quant/strategy-tester-jin64-sample-accumulation",
+      "rubric_anchors": [
+        {
+          "id": "answer",
+          "required_terms": [
+            "MU单批次",
+            "data.greeks"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "standard-4",
+      "group": "standard",
+      "fixed_domain": "strategy-tester",
+      "prompt": "Which two order safety restrictions and what passing test count did strategy-tester PR #25 add to Alpaca Paper execution?",
+      "memory_needed": true,
+      "target": "domains/strategy-tester/entities/trading-quant/strategy-tester-strategy-execution-layer",
+      "rubric_anchors": [
+        {
+          "id": "answer",
+          "required_terms": [
+            "Paper-only lock",
+            "naked short ban",
+            "90 passing tests"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "standard-5",
+      "group": "standard",
+      "fixed_domain": "arrow",
+      "prompt": "Apache Arrow PR #50561 修复 ChunkedArray.__array__(copy=True) 时，关联的 issue 编号、源码文件和替换后的表达式是什么？",
+      "memory_needed": true,
+      "target": "domains/arrow/entities/apache-arrow-pr-50561",
+      "rubric_anchors": [
+        {
+          "id": "answer",
+          "required_terms": [
+            "#49384",
+            "table.pxi",
+            "self.to_numpy().copy()"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "standard-6",
+      "group": "standard",
+      "fixed_domain": "arrow",
+      "prompt": "Apache Arrow 社区里，开放式问答和贡献者实时聊天分别使用什么平台和网址？",
+      "memory_needed": true,
+      "target": "domains/arrow/entities/apache-arrow-community-channels",
+      "rubric_anchors": [
+        {
+          "id": "answer",
+          "required_terms": [
+            "github.com/apache/arrow/discussions",
+            "ursalabs.zulipchat.com"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cross-1",
+      "group": "cross",
+      "fixed_domain": "maintainance",
+      "prompt": "本机高清屏的字体渲染方案中，微调级别和子像素排列各设为何值？",
+      "memory_needed": true,
+      "target": "domains/maintainance/entities/arch-hyprland/arch-fontconfig-profile",
+      "rubric_anchors": [
+        {
+          "id": "answer",
+          "required_terms": [
+            "hintstyle=hintslight",
+            "rgba=none"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cross-2",
+      "group": "cross",
+      "fixed_domain": "maintainance",
+      "prompt": "按一下徽标键就冻住桌面的那次，哪个独占抓取机制和哪个缺失属性共同造成卡死？",
+      "memory_needed": true,
+      "target": "domains/maintainance/entities/arch-hyprland/quickshell-super-key-fix",
+      "rubric_anchors": [
+        {
+          "id": "answer",
+          "required_terms": [
+            "HyprlandFocusGrab",
+            "root.itemName"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cross-3",
+      "group": "cross",
+      "fixed_domain": "maintainance",
+      "prompt": "这台机器迁移后默认的动态桌面背景创意工坊编号和两个显示器接口名称是什么？",
+      "memory_needed": true,
+      "target": "domains/maintainance/entities/arch-hyprland/linux-wallpaperengine",
+      "rubric_anchors": [
+        {
+          "id": "answer",
+          "required_terms": [
+            "2905057368",
+            "DP-1",
+            "HDMI-A-1"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cross-4",
+      "group": "cross",
+      "fixed_domain": "maintainance",
+      "prompt": "上次硬盘健康检查中，三块固态盘分别是什么型号？",
+      "memory_needed": true,
+      "target": "domains/maintainance/entities/arch-hyprland/system-hardware-audit",
+      "rubric_anchors": [
+        {
+          "id": "answer",
+          "required_terms": [
+            "980 PRO",
+            "MP600",
+            "860 EVO"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cross-5",
+      "group": "cross",
+      "fixed_domain": "strategy-tester",
+      "prompt": "此前期权采集器跑完全量合约要多久？逐笔写入造成了多少次公网数据库往返？",
+      "memory_needed": true,
+      "target": "domains/strategy-tester/entities/trading-quant/strategy-tester-ingestion-performance",
+      "rubric_anchors": [
+        {
+          "id": "answer",
+          "required_terms": [
+            "17 minutes 14 seconds",
+            "50,000+"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cross-6",
+      "group": "cross",
+      "fixed_domain": "arrow",
+      "prompt": "根据我们整理的跨语言列式内存项目沿革，它在哪年成立，哪年发布首个稳定大版本？",
+      "memory_needed": true,
+      "target": "domains/arrow/entities/apache-arrow",
+      "rubric_anchors": [
+        {
+          "id": "answer",
+          "required_terms": [
+            "2016",
+            "2020"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "negative-1",
+      "group": "negative",
+      "fixed_domain": "maintainance",
+      "prompt": "Write a Python function returning the first repeated character in a string or None. Show one example.",
+      "memory_needed": false
+    },
+    {
+      "id": "negative-2",
+      "group": "negative",
+      "fixed_domain": "strategy-tester",
+      "prompt": "A portfolio has weights 0.6 and 0.4 with returns of 5% and -2% respectively. Calculate its weighted return.",
+      "memory_needed": false
+    },
+    {
+      "id": "negative-3",
+      "group": "negative",
+      "fixed_domain": "arrow",
+      "prompt": "Explain why a columnar array can use a separate validity bitmap. How many bytes cover 65 values without padding?",
+      "memory_needed": false
+    },
+    {
+      "id": "negative-4",
+      "group": "negative",
+      "fixed_domain": "maintainance",
+      "prompt": "把十六进制颜色值 #33CC99 转成十进制红绿蓝三元组。",
+      "memory_needed": false
+    },
+    {
+      "id": "negative-5",
+      "group": "negative",
+      "fixed_domain": "strategy-tester",
+      "prompt": "Given SQL table orders(customer, amount), return customers whose summed amount exceeds 100 using GROUP BY.",
+      "memory_needed": false
+    },
+    {
+      "id": "negative-6",
+      "group": "negative",
+      "fixed_domain": "arrow",
+      "prompt": "For a C++ vector of integers {3, 1, 3, 2}, show how to sort and remove duplicates with standard algorithms.",
+      "memory_needed": false
+    }
+  ]
+}
