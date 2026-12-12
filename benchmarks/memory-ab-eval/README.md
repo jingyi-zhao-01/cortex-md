@@ -18,24 +18,30 @@
 ## Usage
 
 ```bash
-# 1. Run 100% offline mock unit tests (0 outbound calls)
+# 0. Ensure offline o200k_base tiktoken vocab is pre-seeded (never auto-downloads)
+export TIKTOKEN_CACHE_DIR="${TIKTOKEN_CACHE_DIR:-$HOME/.cache/tiktoken}"
+
+# 1. Run 100% offline mock unit tests (0 external network calls)
 node --test benchmarks/memory-ab-eval/test_eval_harness.mjs
 
-# 2. Run 100% offline 20-task dry-run (strict 2-arm A/C, 0 outbound calls)
+# 2. Run 100% offline 20-task dry-run (strict 2-arm A/C, 0 external calls)
 node benchmarks/memory-ab-eval/run_eval.mjs --dry-run
 
 # 3. Run standalone synthetic CWD routing-drift probe
 node benchmarks/memory-ab-eval/test_routing_drift.mjs
 
 # 4. Run live strict 2-arm A/C ONLY after reviewer sign-off + owner outbound authorization
-node benchmarks/memory-ab-eval/run_eval.mjs --live --allow-private-outbound --model deepseek/deepseek-v4-flash
+#    (In formal blind runs, separate --grader-dir and --private-dir by OS account/permissions)
+node benchmarks/memory-ab-eval/run_eval.mjs --live --allow-private-outbound \
+  --grader-dir /path/to/grader_pack --private-dir /path/to/private_audit \
+  --model deepseek/deepseek-v4-flash
 
-# 5. Stage 2 SHA-256-locked unblinding (only after blind_scores.json is locked & complete)
+# 5. Stage 2 full-pack manifest + grades_sha256 hard-locked unblinding
 node benchmarks/memory-ab-eval/unblind.mjs \
-  --bundle benchmarks/memory-ab-eval/out/grader_pack/blind_bundle.json \
-  --key benchmarks/memory-ab-eval/out/private_audit/blind_key.json \
-  --telemetry benchmarks/memory-ab-eval/out/private_audit/telemetry_meta.json \
-  --private-dir benchmarks/memory-ab-eval/out/private_audit \
-  --scores benchmarks/memory-ab-eval/out/blind_scores.json \
-  --out benchmarks/memory-ab-eval/out/private_audit/unblinded_report.json
+  --bundle /path/to/grader_pack/blind_bundle.json \
+  --key /path/to/private_audit/blind_key.json \
+  --telemetry /path/to/private_audit/telemetry_meta.json \
+  --private-dir /path/to/private_audit \
+  --scores /path/to/blind_scores.json \
+  --out /path/to/private_audit/unblinded_report.json
 ```

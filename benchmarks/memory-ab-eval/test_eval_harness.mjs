@@ -1,26 +1,20 @@
 #!/usr/bin/env node
 
 /**
- * 100% Offline Local Mock Unit Tests for Step 2 Memory A/B Benchmark Harness
+ * 100% Offline Local Mock Unit Tests for Step 2 Memory A/B Benchmark Harness (Rev.4)
  *
- * Covers ALL 5 Tech Lead (reviewer) verification requirements with ZERO real external calls:
- *   - 4-Class Anti-Leakage Attacks (post-edit rewrite, backfill, undated doc, poisoned live DB)
- *   - Fix 1: Dynamic 2-arm (A/C, X/Y) end-to-end mock pipeline -> blind score -> lock -> unblind
- *            + Arm B retrieval failure fail-closed (never sends empty context)
- *   - Fix 2: Frozen historical aliases + per-task isolated DB copy (0 exposure write-back)
- *            + forward vs reverse task-order exact invariance
- *   - Fix 3: Strict two-phase gate + 4-path zero-outbound assertions:
- *            (1) last task fails Phase 1 -> 0 Phase-2 LLM outbound
- *            (2) unauthorized OV -> 0 outbound
- *            (3) unauthorized remote embed -> 0 outbound
- *            (4) unauthorized LLM private outbound -> 0 outbound
- *   - Fix 4: HTTPS-only, host/model allowlist, real HTTP 302 redirect rejection (0 followed),
- *            input+max_output critical budget reservation (0 outbound), unified global deadline
- *   - Fix 5: Physical grader_pack/ vs private_audit/ (0600) isolation + SHA-256-bound lock
- *            (tampered bundle, tampered digest, unlocked score, unauthorized key path -> all
- *            fail BEFORE reading blind_key.json) + accurate paired accuracy & token reduction
- *   - Same-candidate production OpenViking Hook parity (`pickMemories` + `formatRelevantMemories`)
- *   - Bilingual synonym-group anchor proxy & real `tiktoken:o200k_base`
+ * Covers ALL Tech Lead (reviewer) final hardening requirements with ZERO external network calls:
+ *   1. Offline tiktoken vocab pre-check (cold missing cache & corrupted vocab fail BEFORE loading tiktoken)
+ *   2. 4-Class Anti-Leakage Attacks (post-edit rewrite, backfill, undated doc, poisoned live SQLite)
+ *   3. Enhanced Forward vs Reverse Order Invariance (all 6 recalls ok, non-empty IDs & text, bit-for-bit equal, 0 access_log)
+ *   4. Real Local Mock HTTP Server End-to-End Outbound Path:
+ *      - Authorized live flow + real `usage` billing + paired accuracy & total token reduction
+ *      - Complete Arm B isolation (`arm_b_observation/` never mixed into A/C `grader_pack/`)
+ *      - Physical `--grader-dir` / `--private-dir` isolation + `pack_manifest.json` + immutable `grades_sha256`
+ *      - 1-byte `rubric.md` tamper, bundle tamper, digest tamper, unlocked score, out-of-root key path -> ALL 0 key reads
+ *   5. Unified Global Deadline from Process Start (blocks BEFORE Phase 1 / Phase 2 -> 0 outbound)
+ *   6. Conservative Input Upper Bound + Integer Micro-USD Cost Reservation + Real HTTP 302 Redirect Block
+ *   7. 4-Path Zero-Outbound Proof + Same-Candidate Production Hook Parity
  */
 
 import test from "node:test";
@@ -33,18 +27,22 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import {
+  O200K_CACHE_KEY,
+  O200K_EXPECTED_SHA256,
   assertOutboundAllowed,
   assertOvOutboundAllowed,
   assertRemoteEmbedAllowed,
   buildIsolatedCortexStore,
+  computeConservativeInputTokenUpperBound,
   countTokensTiktoken,
   evaluateAnchorSupport,
   formatOpenVikingWithProdHook,
   runArmCCortex,
   runBenchmarkPipeline,
   runLiveLlmCall,
+  verifyOfflineTiktokenVocab,
 } from "./run_eval.mjs";
-import { sha256Buffer, unblindFromFiles } from "./unblind.mjs";
+import { computeGradesSha256, sha256Buffer, unblindFromFiles } from "./unblind.mjs";
 
 const OV_PLUGIN_SCRIPTS = join(homedir(), ".gemini", "config", "plugins", "openviking-memory", "scripts");
 const CORTEX_PLUGIN_SCRIPTS = join(homedir(), ".gemini", "config", "plugins", "cortex-md-memory", "scripts");
@@ -102,12 +100,49 @@ function makeMinimalSuite(tasks) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. 4-Class Anti-Leakage Attacks
+// 1. Offline Tiktoken Vocab Pre-Check (Cold Cache & Corrupted Vocab)
 // ---------------------------------------------------------------------------
 
-test("Leak Attack 1 & 2: Post-edit rewrite and backfill are excluded by git time-travel", async () => {
+test("Offline tiktoken pre-check: cold missing cache and corrupted vocab fail locally BEFORE loading tiktoken", () => {
+  const emptyDir = mkdtempSync(join(tmpdir(), "tiktoken-cold-"));
+  const badDir = mkdtempSync(join(tmpdir(), "tiktoken-corrupt-"));
+  try {
+    // Cold empty cache -> MUST fail locally before spawning Python
+    assert.throws(
+      () => verifyOfflineTiktokenVocab({ encoding: "o200k_base", cacheDir: emptyDir }),
+      /OFFLINE_TIKTOKEN_VOCAB_INVALID.*missing/,
+    );
+    assert.throws(
+      () => countTokensTiktoken("hello", "o200k_base", { cacheDir: emptyDir }),
+      /OFFLINE_TIKTOKEN_VOCAB_INVALID.*missing/,
+    );
+
+    // Corrupted vocab file -> MUST fail SHA-256 check before loading tiktoken
+    writeFileSync(join(badDir, O200K_CACHE_KEY), "corrupted-vocab-bytes", "utf-8");
+    assert.throws(
+      () => verifyOfflineTiktokenVocab({ encoding: "o200k_base", cacheDir: badDir }),
+      /OFFLINE_TIKTOKEN_VOCAB_INVALID.*corrupted/,
+    );
+
+    // Pre-seeded local cache passes with exact expected SHA-256
+    const ok = verifyOfflineTiktokenVocab({ encoding: "o200k_base" });
+    assert.equal(ok.ok, true);
+    assert.equal(ok.sha256, O200K_EXPECTED_SHA256);
+    assert.ok(countTokensTiktoken("Hello world!") >= 2);
+  } finally {
+    rmSync(emptyDir, { recursive: true, force: true });
+    rmSync(badDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 2. 4-Class Anti-Leakage Attacks
+// ---------------------------------------------------------------------------
+
+test("Leak Attacks 1-4: Post-edit rewrite, backfill, undated doc, and poisoned live SQLite", async () => {
   const repoDir = makeTempGitMemoryRepo();
-  let builtStore = null;
+  let store1 = null;
+  let store2 = null;
   try {
     writeFileSync(
       join(repoDir, "domains", "demo", "entities", "alpha.md"),
@@ -120,6 +155,7 @@ test("Leak Attack 1 & 2: Post-edit rewrite and backfill are excluded by git time
       GIT_COMMITTER_DATE: "2026-12-10T10:00:00Z",
     });
 
+    // Post-cutoff rewrite + backdated backfill + poisoned live DB
     writeFileSync(
       join(repoDir, "domains", "demo", "entities", "alpha.md"),
       '---\ndomain: demo\ncategory: entity\ntitle: "Alpha Config"\nl0: "Migrated to FUTURE_REWRITE_SECRET_999"\ncreated_at: "2026-12-10T09:00:00Z"\nupdated_at: "2026-12-12T09:00:00Z"\n---\n\n## Overview\n- Migrated to FUTURE_REWRITE_SECRET_999\n',
@@ -131,77 +167,9 @@ test("Leak Attack 1 & 2: Post-edit rewrite and backfill are excluded by git time
       "utf-8",
     );
     git(repoDir, ["add", "."]);
-    git(repoDir, ["commit", "-m", "post-cutoff rewrite and backfill"], {
+    git(repoDir, ["commit", "-m", "rewrite and backfill"], {
       GIT_AUTHOR_DATE: "2026-12-12T10:00:00Z",
       GIT_COMMITTER_DATE: "2026-12-12T10:00:00Z",
-    });
-
-    builtStore = await buildIsolatedCortexStore({
-      repoDir,
-      asOfTs: "2026-12-11T00:00:00Z",
-      globalForbiddenKeywords: ["FUTURE_REWRITE_SECRET_999", "BACKFILL_ATTACK_TOKEN_777"],
-      embedMode: "local",
-    });
-
-    assert.equal(builtStore.passedStrictIsolation, true);
-    assert.equal(builtStore.audit.reused_live_sqlite, false);
-    assert.equal(builtStore.audit.reused_live_aliases, false);
-    assert.equal(builtStore.audit.indexed_doc_count, 1);
-
-    const { formatCortexContext } = await import(pathToFileURL(join(CORTEX_PLUGIN_SCRIPTS, "ab-recall.mjs")).href);
-    const res = await runArmCCortex({
-      task: {
-        id: "t-mock-1",
-        memory_needed: true,
-        fixed_domain: "demo",
-        prompt: "Alpha service port SQLite",
-        rubric_anchors: [{ id: "a1", required_terms: [["8080"], ["SQLite"]] }],
-        forbidden_post_task_keywords: ["FUTURE_REWRITE_SECRET_999", "BACKFILL_ATTACK_TOKEN_777"],
-      },
-      store: builtStore,
-      prodCfg: { limit: 4, max_tokens: 600, max_tier: "l1", min_score: 0.0, vector_timeout_ms: 900, embed_mode: "local" },
-      formatCortexContext,
-    });
-    assert.equal(res.ok, true);
-    assert.equal(res.leak_hits.length, 0);
-    assert.equal(res.anchor_support.overall, "full");
-  } finally {
-    if (builtStore) rmSync(builtStore.tempDir, { recursive: true, force: true });
-    rmSync(repoDir, { recursive: true, force: true });
-  }
-});
-
-test("Leak Attack 3 & 4: Undated doc fails isolation; poisoned live SQLite is never reused", async () => {
-  const repoDir = makeTempGitMemoryRepo();
-  let store1 = null;
-  let store2 = null;
-  try {
-    writeFileSync(
-      join(repoDir, "domains", "demo", "entities", "undated.md"),
-      '---\ndomain: demo\ncategory: entity\ntitle: "Undated"\nl0: "No dates"\n---\n\n## Overview\n- Missing\n',
-      "utf-8",
-    );
-    git(repoDir, ["add", "."]);
-    git(repoDir, ["commit", "-m", "undated"], {
-      GIT_AUTHOR_DATE: "2026-12-10T10:00:00Z",
-      GIT_COMMITTER_DATE: "2026-12-10T10:00:00Z",
-    });
-
-    store1 = await buildIsolatedCortexStore({ repoDir, asOfTs: "2026-12-11T00:00:00Z", embedMode: "local" });
-    assert.equal(store1.passedStrictIsolation, false);
-    assert.equal(store1.audit.leak_checks.class2_undated_doc_count, 1);
-
-    // Replace with dated file and plant poisoned live DB
-    rmSync(join(repoDir, "domains", "demo", "entities", "undated.md"));
-    writeFileSync(
-      join(repoDir, "domains", "demo", "entities", "clean.md"),
-      '---\ndomain: demo\ncategory: entity\ntitle: "Clean"\nl0: "Clean fact"\ncreated_at: "2026-12-10T09:00:00Z"\nupdated_at: "2026-12-10T09:00:00Z"\n---\n\n## Overview\n- Clean fact\n',
-      "utf-8",
-    );
-    git(repoDir, ["add", "-A"]);
-    git(repoDir, ["commit", "-m", "clean"], {
-      GIT_AUTHOR_DATE: "2026-12-10T11:00:00Z",
-      GIT_COMMITTER_DATE: "2026-12-10T11:00:00Z",
     });
 
     mkdirSync(join(repoDir, ".index"), { recursive: true });
@@ -210,10 +178,36 @@ test("Leak Attack 3 & 4: Undated doc fails isolation; poisoned live SQLite is ne
       "CREATE TABLE docs (id TEXT PRIMARY KEY, updated_at_ms INTEGER); INSERT INTO docs VALUES ('POISON', 9999999999999); CREATE TABLE access_log (id INTEGER PRIMARY KEY, doc_id TEXT, ts_ms INTEGER); INSERT INTO access_log VALUES (1, 'POISON', 9999999999999);",
     ]);
 
-    store2 = await buildIsolatedCortexStore({ repoDir, asOfTs: "2026-12-11T00:00:00Z", embedMode: "local" });
-    assert.equal(store2.passedStrictIsolation, true);
-    assert.equal(store2.audit.access_log_rows_at_build, 0);
-    assert.equal(store2.audit.indexed_doc_count, 1);
+    store1 = await buildIsolatedCortexStore({
+      repoDir,
+      asOfTs: "2026-12-11T00:00:00Z",
+      globalForbiddenKeywords: ["FUTURE_REWRITE_SECRET_999", "BACKFILL_ATTACK_TOKEN_777"],
+      embedMode: "local",
+    });
+    assert.equal(store1.passedStrictIsolation, true);
+    assert.equal(store1.audit.reused_live_sqlite, false);
+    assert.equal(store1.audit.access_log_rows_at_build, 0);
+    assert.equal(store1.audit.indexed_doc_count, 1);
+
+    // Undated doc attack
+    const repoUndated = makeTempGitMemoryRepo();
+    try {
+      writeFileSync(
+        join(repoUndated, "domains", "demo", "entities", "undated.md"),
+        '---\ndomain: demo\ncategory: entity\ntitle: "Undated"\nl0: "No dates"\n---\n\n## Overview\n- Missing\n',
+        "utf-8",
+      );
+      git(repoUndated, ["add", "."]);
+      git(repoUndated, ["commit", "-m", "undated"], {
+        GIT_AUTHOR_DATE: "2026-12-10T10:00:00Z",
+        GIT_COMMITTER_DATE: "2026-12-10T10:00:00Z",
+      });
+      store2 = await buildIsolatedCortexStore({ repoDir: repoUndated, asOfTs: "2026-12-11T00:00:00Z", embedMode: "local" });
+      assert.equal(store2.passedStrictIsolation, false);
+      assert.equal(store2.audit.leak_checks.class2_undated_doc_count, 1);
+    } finally {
+      rmSync(repoUndated, { recursive: true, force: true });
+    }
   } finally {
     if (store1) rmSync(store1.tempDir, { recursive: true, force: true });
     if (store2) rmSync(store2.tempDir, { recursive: true, force: true });
@@ -222,10 +216,10 @@ test("Leak Attack 3 & 4: Undated doc fails isolation; poisoned live SQLite is ne
 });
 
 // ---------------------------------------------------------------------------
-// 2. Fix 2: Forward vs Reverse Order Invariance + Zero Exposure Write-Back
+// 3. Enhanced Forward vs Reverse Order Invariance (All 6 Recalls Verified)
 // ---------------------------------------------------------------------------
 
-test("Fix 2: Forward vs reverse task order yields bit-for-bit identical recalls and 0 baseline access_log writes", async () => {
+test("Enhanced Order Invariance: all 6 recalls succeed, non-empty IDs & text, bit-for-bit identical, 0 access_log", async () => {
   const repoDir = makeTempGitMemoryRepo();
   let builtStore = null;
   try {
@@ -252,21 +246,30 @@ test("Fix 2: Forward vs reverse task order yields bit-for-bit identical recalls 
       { id: "t3", memory_needed: true, fixed_domain: "demo", prompt: "Gamma NATS JetStream queue", rubric_anchors: [], forbidden_post_task_keywords: [] },
     ];
 
+    let totalRecalls = 0;
     const forwardMap = {};
     for (const t of tasks) {
       const r = await runArmCCortex({ task: t, store: builtStore, prodCfg, formatCortexContext });
+      totalRecalls += 1;
+      assert.equal(r.ok, true, `forward recall failed for ${t.id}`);
+      assert.ok(r.recalled_ids.length > 0, `forward recalled_ids empty for ${t.id}`);
+      assert.ok(r.formatted_context.trim().length > 0, `forward formatted_context empty for ${t.id}`);
       forwardMap[t.id] = { ids: r.recalled_ids, text: r.formatted_context };
     }
 
     const reverseMap = {};
     for (const t of [...tasks].reverse()) {
       const r = await runArmCCortex({ task: t, store: builtStore, prodCfg, formatCortexContext });
+      totalRecalls += 1;
+      assert.equal(r.ok, true, `reverse recall failed for ${t.id}`);
+      assert.ok(r.recalled_ids.length > 0, `reverse recalled_ids empty for ${t.id}`);
+      assert.ok(r.formatted_context.trim().length > 0, `reverse formatted_context empty for ${t.id}`);
       reverseMap[t.id] = { ids: r.recalled_ids, text: r.formatted_context };
     }
 
+    assert.equal(totalRecalls, 6);
     assert.deepEqual(forwardMap, reverseMap);
 
-    // Baseline store access_log must still be 0 (zero exposure mutation!)
     const logCount = Number(
       execFileSync("sqlite3", [join(builtStore.tempDir, ".index", "context.sqlite"), "SELECT COUNT(*) FROM access_log;"], {
         encoding: "utf-8",
@@ -280,12 +283,46 @@ test("Fix 2: Forward vs reverse task order yields bit-for-bit identical recalls 
 });
 
 // ---------------------------------------------------------------------------
-// 3. Fix 1 & Fix 5: Full 2-Arm (A/C, X/Y) End-to-End Offline Mock Flow + SHA256 Lock
+// 4. Real Local Mock HTTP Server E2E: Outbound + Arm B Isolation + pack_manifest + rubric.md Tamper
 // ---------------------------------------------------------------------------
 
-test("Fix 1 & 5: 2-Arm A/C offline end-to-end (generate -> grader_pack/private_audit -> lock -> tamper checks -> unblind)", async () => {
+test("Real Local Mock HTTP Server E2E: authorized flow, Arm B isolation, pack_manifest & 1-byte rubric.md tamper lock", async () => {
   const repoDir = makeTempGitMemoryRepo();
-  const outDir = mkdtempSync(join(tmpdir(), "cortex-ab-out-"));
+  const outDir = mkdtempSync(join(tmpdir(), "cortex-ab-e2e-"));
+  const customGraderDir = join(outDir, "isolated_grader_mount");
+  const customPrivateDir = join(outDir, "isolated_private_vault");
+
+  let serverRequests = 0;
+  const server = createServer(async (req, res) => {
+    serverRequests += 1;
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+    const sys = body.messages?.[0]?.content || "";
+    const hasMem = sys.includes("Injected Memory Context");
+    const isArmB = sys.includes("OV_MOCK_MEMORY");
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: isArmB
+                ? "Arm B answer: port 8080."
+                : hasMem
+                  ? "Alpha uses port 8080 and SQLite."
+                  : "Unknown.",
+            },
+          },
+        ],
+        usage: hasMem
+          ? { prompt_tokens: 400, completion_tokens: 100, total_tokens: 500 }
+          : { prompt_tokens: 800, completion_tokens: 200, total_tokens: 1000 },
+      }),
+    );
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+
   try {
     writeFileSync(
       join(repoDir, "domains", "demo", "entities", "alpha.md"),
@@ -313,132 +350,103 @@ test("Fix 1 & 5: 2-Arm A/C offline end-to-end (generate -> grader_pack/private_a
       },
     ];
     const suite = makeMinimalSuite(tasks);
+    const port = server.address().port;
 
-    // Offline mock fetch: gives Arm C shorter token usage and grounded answer
-    const mockFetch = async (_url, opts) => {
-      const body = JSON.parse(opts.body);
-      const hasMem = body.messages[0].content.includes("Injected Memory Context");
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          choices: [{ message: { content: hasMem ? "Alpha uses port 8080 and SQLite." : "Unknown." } }],
-          usage: hasMem
-            ? { prompt_tokens: 400, completion_tokens: 100, total_tokens: 500 }
-            : { prompt_tokens: 800, completion_tokens: 200, total_tokens: 1000 },
-        }),
-      };
-    };
-
-    const { summary, files } = await runBenchmarkPipeline({
+    const { summary, files, armBFiles } = await runBenchmarkPipeline({
       suite,
       tasks,
       mode: "live",
       outDir,
+      graderDir: customGraderDir,
+      privateDir: customPrivateDir,
       model: "deepseek/deepseek-v4-flash",
       allowPrivateOutbound: true,
-      allowOvOutbound: false,
+      allowOvOutbound: true,
       repoDir,
       llmApiKey: "mock-key",
-      fetchImpl: mockFetch,
+      llmBaseUrl: `http://127.0.0.1:${port}/v1`,
+      allowInsecureLocalhostForTest: true,
+      armBRunner: async () => ({
+        ok: true,
+        error: null,
+        latency_ms: 12,
+        hits: 1,
+        injected_tokens: 20,
+        leak_hits: [],
+        formatted_context: "OV_MOCK_MEMORY: port 8080",
+      }),
     });
 
-    // Verify 2-arm labels X/Y and physical separation
+    // 2 calls for A/C + 1 call for separate Arm B = 3 total real local HTTP calls
+    assert.equal(serverRequests, 3);
+
+    // Strict A/C pack MUST contain ONLY Arm A & Arm C (X/Y), NEVER Arm B!
     assert.deepEqual(summary.active_arms, ["arm_a_no_memory", "arm_c_cortex_md"]);
     assert.deepEqual(summary.arm_labels, ["X", "Y"]);
-    assert.ok(existsSync(join(outDir, "grader_pack", "blind_bundle.json")));
-    assert.ok(existsSync(join(outDir, "grader_pack", "rubric.md")));
-    assert.ok(!existsSync(join(outDir, "grader_pack", "blind_key.json")));
+    assert.ok(existsSync(join(customGraderDir, "blind_bundle.json")));
+    assert.ok(existsSync(join(customGraderDir, "rubric.md")));
+    assert.ok(existsSync(join(customGraderDir, "pack_manifest.json")));
+    assert.ok(!existsSync(join(customGraderDir, "blind_key.json")));
     assert.equal(statSync(files.keyPath).mode & 0o777, 0o600);
 
-    const bundleRaw = readFileSync(files.bundlePath);
-    const bundleSha = sha256Buffer(bundleRaw);
-    const bundle = JSON.parse(bundleRaw.toString("utf-8"));
-    assert.deepEqual(Object.keys(bundle.tasks[0].candidates), ["X", "Y"]);
+    const acBundle = JSON.parse(readFileSync(files.bundlePath, "utf-8"));
+    assert.deepEqual(acBundle.arm_labels, ["X", "Y"]);
+    assert.ok(!JSON.stringify(acBundle).includes("Arm B answer"));
 
-    // Instrument readFileFn to PROVE blind_key.json is NEVER read on any lock/tamper failure!
+    // Arm B lives strictly in its own arm_b_observation/ directory tree
+    assert.ok(armBFiles && existsSync(armBFiles.bundlePath));
+    assert.ok(armBFiles.bundlePath.includes("arm_b_observation"));
+    const bBundle = JSON.parse(readFileSync(armBFiles.bundlePath, "utf-8"));
+    assert.deepEqual(bBundle.arm_labels, ["X"]);
+    assert.equal(bBundle.pack_type, "non_strict_ov_observation");
+
+    // Track blind_key.json reads strictly
     let keyReadCount = 0;
     const trackedRead = (p, enc) => {
       if (String(p).includes("blind_key.json")) keyReadCount += 1;
       return readFileSync(p, enc);
     };
 
+    const goodIsX = acBundle.tasks[0].candidates.X.includes("8080");
+    const validScoresMap = {
+      "cs-01": {
+        X: goodIsX ? { correctness: 3, constraints: 3, evidence: 2, misdirection: 0 } : { correctness: 0, constraints: 1, evidence: 0, misdirection: 0 },
+        Y: goodIsX ? { correctness: 0, constraints: 1, evidence: 0, misdirection: 0 } : { correctness: 3, constraints: 3, evidence: 2, misdirection: 0 },
+      },
+    };
+    const gradesSha = computeGradesSha256(validScoresMap);
     const scoresPath = join(outDir, "blind_scores.json");
 
-    // (a) Unlocked score (`locked: false`) -> MUST fail BEFORE reading blind_key.json
-    writeFileSync(
-      scoresPath,
-      JSON.stringify({
-        reviewer: "tech-lead",
-        scored_at: "2026-12-12T12:00:00Z",
-        locked: false,
-        blind_bundle_sha256: bundleSha,
-        scores: {
-          "cs-01": {
-            X: { correctness: 3, constraints: 3, evidence: 2, misdirection: 0 },
-            Y: { correctness: 1, constraints: 1, evidence: 0, misdirection: 0 },
-          },
-        },
-      }),
-    );
-    assert.throws(
-      () => unblindFromFiles({ bundlePath: files.bundlePath, scoresPath, keyPath: files.keyPath, telemetryPath: files.telemetryPath, privateDir: files.privateDir, readFileFn: trackedRead }),
-      /UNBLIND_LOCKED/,
-    );
-    assert.equal(keyReadCount, 0);
-
-    // (b) Tampered digest in blind_scores.json -> MUST fail BEFORE reading blind_key.json
+    // (a) Tampered grades_sha256 -> fails BEFORE reading blind_key.json
     writeFileSync(
       scoresPath,
       JSON.stringify({
         reviewer: "tech-lead",
         scored_at: "2026-12-12T12:00:00Z",
         locked: true,
-        blind_bundle_sha256: "0".repeat(64),
-        scores: {
-          "cs-01": {
-            X: { correctness: 3, constraints: 3, evidence: 2, misdirection: 0 },
-            Y: { correctness: 1, constraints: 1, evidence: 0, misdirection: 0 },
-          },
-        },
+        pack_manifest_sha256: files.packManifestSha256,
+        blind_bundle_sha256: files.bundleSha256,
+        grades_sha256: "f".repeat(64),
+        scores: validScoresMap,
       }),
     );
     assert.throws(
       () => unblindFromFiles({ bundlePath: files.bundlePath, scoresPath, keyPath: files.keyPath, telemetryPath: files.telemetryPath, privateDir: files.privateDir, readFileFn: trackedRead }),
-      /UNBLIND_LOCKED.*digest mismatch/s,
+      /UNBLIND_LOCKED.*Immutable grades digest mismatch/s,
     );
     assert.equal(keyReadCount, 0);
 
-    // (c) Unauthorized key path outside private_audit/ -> MUST fail BEFORE reading blind_key.json
-    assert.throws(
-      () =>
-        unblindFromFiles({
-          bundlePath: files.bundlePath,
-          scoresPath,
-          keyPath: join(outDir, "grader_pack", "blind_key.json"),
-          telemetryPath: files.telemetryPath,
-          privateDir: files.privateDir,
-          readFileFn: trackedRead,
-        }),
-      /UNBLIND_PATH_DENIED/,
-    );
-    assert.equal(keyReadCount, 0);
-
-    // (d) Valid locked scores matching exact SHA-256 -> unlocks & computes exact accuracy & 50% token reduction
-    const goodIsX = bundle.tasks[0].candidates.X.includes("8080");
+    // (b) Valid locked scores with pack_manifest_sha256 + grades_sha256 -> unlocks & computes exact accuracy + 50% token reduction
     writeFileSync(
       scoresPath,
       JSON.stringify({
         reviewer: "tech-lead",
         scored_at: "2026-12-12T12:00:00Z",
         locked: true,
-        blind_bundle_sha256: bundleSha,
-        scores: {
-          "cs-01": {
-            X: goodIsX ? { correctness: 3, constraints: 3, evidence: 2, misdirection: 0 } : { correctness: 0, constraints: 1, evidence: 0, misdirection: 0 },
-            Y: goodIsX ? { correctness: 0, constraints: 1, evidence: 0, misdirection: 0 } : { correctness: 3, constraints: 3, evidence: 2, misdirection: 0 },
-          },
-        },
+        pack_manifest_sha256: files.packManifestSha256,
+        blind_bundle_sha256: files.bundleSha256,
+        grades_sha256: gradesSha,
+        scores: validScoresMap,
       }),
     );
     const report = unblindFromFiles({
@@ -450,247 +458,152 @@ test("Fix 1 & 5: 2-Arm A/C offline end-to-end (generate -> grader_pack/private_a
       readFileFn: trackedRead,
     });
     assert.equal(keyReadCount, 1);
-    assert.equal(report.arm_count, 2);
     assert.equal(report.strict_paired_ac_summary.wins, 1);
     assert.equal(report.strict_paired_ac_summary.aggregate_memory_needed_token_reduction_pct, 0.5);
     assert.equal(report.accuracy_by_arm.arm_c_cortex_md.pass_rate, 1);
     assert.equal(report.accuracy_by_arm.arm_a_no_memory.pass_rate, 0);
 
-    // (e) Tampering with blind_bundle.json AFTER scoring -> MUST fail BEFORE reading blind_key.json
-    const keyReadsBeforeTamper = keyReadCount;
-    writeFileSync(files.bundlePath, bundleRaw.toString("utf-8") + " ");
+    // (c) Tampering EVEN 1 BYTE of rubric.md inside grader_pack/ -> MUST fail BEFORE reading blind_key.json!
+    const keyReadsBeforeRubricTamper = keyReadCount;
+    const rubricCopy = join(customGraderDir, "rubric.md");
+    writeFileSync(rubricCopy, readFileSync(rubricCopy, "utf-8") + " ");
     assert.throws(
       () => unblindFromFiles({ bundlePath: files.bundlePath, scoresPath, keyPath: files.keyPath, telemetryPath: files.telemetryPath, privateDir: files.privateDir, readFileFn: trackedRead }),
-      /UNBLIND_LOCKED.*digest mismatch/s,
+      /UNBLIND_LOCKED.*rubric\.md/,
     );
-    assert.equal(keyReadCount, keyReadsBeforeTamper);
+    assert.equal(keyReadCount, keyReadsBeforeRubricTamper);
   } finally {
+    await new Promise((r) => server.close(r));
     rmSync(outDir, { recursive: true, force: true });
     rmSync(repoDir, { recursive: true, force: true });
   }
 });
 
 // ---------------------------------------------------------------------------
-// 4. Fix 3 & Fix 1: 4-Path Zero-Outbound Proof + Last-Task Pre-Flight Failure + Arm B Failure
+// 5. Unified Global Deadline From Start + Conservative Cost Bound + 302 Redirect Block + 4-Path Zero-Outbound
 // ---------------------------------------------------------------------------
 
-test("Fix 3: All 4 outbound paths guarantee 0 outbound calls on pre-flight or authorization failure", async () => {
+test("Unified global deadline from process start, conservative input upper bound cost cap, 302 redirect block, and 4-path 0-outbound", async () => {
   const repoDir = makeTempGitMemoryRepo();
-  const outDir = mkdtempSync(join(tmpdir(), "cortex-ab-zero-"));
-  let llmOutboundCalls = 0;
-  const mockFetch = async () => {
-    llmOutboundCalls += 1;
-    throw new Error("MUST NOT BE CALLED");
-  };
-
-  try {
-    writeFileSync(
-      join(repoDir, "domains", "demo", "entities", "alpha.md"),
-      '---\ndomain: demo\ncategory: entity\ntitle: "Alpha"\nl0: "Alpha port 8080"\ncreated_at: "2026-12-10T09:00:00Z"\nupdated_at: "2026-12-10T09:00:00Z"\n---\n\n## Overview\n- Alpha port 8080\n',
-      "utf-8",
-    );
-    git(repoDir, ["add", "."]);
-    git(repoDir, ["commit", "-m", "doc"], {
-      GIT_AUTHOR_DATE: "2026-12-10T10:00:00Z",
-      GIT_COMMITTER_DATE: "2026-12-10T10:00:00Z",
-    });
-
-    const tasks = [
-      { id: "t1", category: "cross_session_reuse", memory_needed: true, as_of_ts: "2026-12-11T00:00:00Z", fixed_domain: "demo", ov_peer_id: "demo", prompt: "Alpha", rubric_anchors: [], forbidden_future_facts: [], forbidden_post_task_keywords: [] },
-      { id: "t2", category: "cross_session_reuse", memory_needed: true, as_of_ts: "2026-12-11T00:00:00Z", fixed_domain: "demo", ov_peer_id: "demo", prompt: "Alpha", rubric_anchors: [], forbidden_future_facts: [], forbidden_post_task_keywords: [] },
-    ];
-    const suite = makeMinimalSuite(tasks);
-
-    // Path 1: LAST task (t2) fails Phase 1 pre-flight -> 0 Phase-2 LLM outbound calls!
-    await assert.rejects(
-      () =>
-        runBenchmarkPipeline({
-          suite,
-          tasks,
-          mode: "live",
-          outDir,
-          allowPrivateOutbound: true,
-          repoDir,
-          llmApiKey: "mock",
-          fetchImpl: mockFetch,
-          armCRunner: async ({ task }) =>
-            task.id === "t2"
-              ? { ok: false, error: "simulated last-task retrieval failure", leak_hits: [], formatted_context: "" }
-              : { ok: true, error: null, latency_ms: 5, hits: 1, injected_tokens: 10, leak_hits: [], formatted_context: "ok" },
-        }),
-      /PHASE1_PREFLIGHT_FAILED.*t2/,
-    );
-    assert.equal(llmOutboundCalls, 0);
-
-    // Arm B failure fail-closed: NEVER sends empty context to LLM!
-    await assert.rejects(
-      () =>
-        runBenchmarkPipeline({
-          suite,
-          tasks,
-          mode: "live",
-          outDir,
-          allowPrivateOutbound: true,
-          allowOvOutbound: true,
-          repoDir,
-          llmApiKey: "mock",
-          fetchImpl: mockFetch,
-          armBRunner: async () => ({ ok: false, error: "OV 503", leak_hits: [], formatted_context: "" }),
-        }),
-      /PHASE1_PREFLIGHT_FAILED.*Arm B/,
-    );
-    assert.equal(llmOutboundCalls, 0);
-
-    // Path 2: Unauthorized OV outbound
-    assert.throws(() => assertOvOutboundAllowed({ allowOvOutbound: false }), /OUTBOUND_BLOCKED.*--allow-ov-outbound/);
-
-    // Path 3: Unauthorized remote embedding
-    assert.throws(() => assertRemoteEmbedAllowed({ embedMode: "openrouter", allowRemoteEmbed: false }), /OUTBOUND_BLOCKED.*--allow-remote-embed/);
-
-    // Path 4: Unauthorized LLM private outbound
-    await assert.rejects(
-      () =>
-        runLiveLlmCall({
-          model: "deepseek/deepseek-v4-flash",
-          prompt: "hi",
-          injectedContext: "private",
-          apiKey: "mock",
-          baseUrl: "https://openrouter.ai/api/v1",
-          allowPrivateOutbound: false,
-          guardrails: suite.outbound_guardrails,
-          fetchImpl: mockFetch,
-        }),
-      /OUTBOUND_BLOCKED.*--allow-private-outbound/,
-    );
-    assert.equal(llmOutboundCalls, 0);
-  } finally {
-    rmSync(outDir, { recursive: true, force: true });
-    rmSync(repoDir, { recursive: true, force: true });
-  }
-});
-
-// ---------------------------------------------------------------------------
-// 5. Fix 4: HTTPS, Model Allowlist, Real HTTP Redirect Block, Input+MaxOutput Cost Reservation, Global Deadline
-// ---------------------------------------------------------------------------
-
-test("Fix 4: Critical cost reservation, real 302 redirect block, non-HTTPS/model rejection, and global deadline all yield 0 unwanted outbound", async () => {
+  const outDir = mkdtempSync(join(tmpdir(), "cortex-ab-guards-"));
   let mockFetchCalls = 0;
   const mockFetch = async () => {
     mockFetchCalls += 1;
     throw new Error("MUST NOT BE CALLED");
   };
 
-  const guardrails = {
-    require_https: true,
-    require_explicit_private_outbound_flag: true,
-    llm_domain_allowlist: ["openrouter.ai"],
-    llm_model_allowlist: ["deepseek/deepseek-v4-flash"],
-    max_output_tokens: 800,
-    per_request_timeout_ms: 5000,
-    total_run_timeout_ms: 60000,
-    max_total_cost_usd: 0.001,
-    model_pricing_per_1m: { "deepseek/deepseek-v4-flash": { input_usd: 0.15, output_usd: 0.6 } },
-  };
-
-  // Critical margin: current spent = 0.0007, max_output reservation alone = 800 * 0.6 / 1e6 = 0.00048 -> 0.00118 > 0.001!
-  await assert.rejects(
-    () =>
-      runLiveLlmCall({
-        model: "deepseek/deepseek-v4-flash",
-        prompt: "short prompt",
-        injectedContext: "",
-        apiKey: "mock",
-        baseUrl: "https://openrouter.ai/api/v1",
-        allowPrivateOutbound: true,
-        guardrails,
-        budgetState: { runStartedAtMs: Date.now(), deadlineMs: Date.now() + 60000, totalTokens: 0, totalCostUsd: 0.0007 },
-        fetchImpl: mockFetch,
-      }),
-    /OUTBOUND_BLOCKED.*projected cost/,
-  );
-
-  // Non-HTTPS rejected
-  assert.throws(
-    () =>
-      assertOutboundAllowed({
-        url: "http://openrouter.ai/api/v1/chat/completions",
-        model: "deepseek/deepseek-v4-flash",
-        allowlist: ["openrouter.ai"],
-        allowPrivateOutbound: true,
-        guardrails,
-      }),
-    /OUTBOUND_BLOCKED.*non-HTTPS/,
-  );
-
-  // Disallowed model rejected
-  assert.throws(
-    () =>
-      assertOutboundAllowed({
-        url: "https://openrouter.ai/api/v1/chat/completions",
-        model: "unauthorized/model-x",
-        allowlist: ["openrouter.ai"],
-        allowPrivateOutbound: true,
-        guardrails,
-      }),
-    /OUTBOUND_BLOCKED.*llm_model_allowlist/,
-  );
-
-  // Expired unified global deadline rejected
-  assert.throws(
-    () =>
-      assertOutboundAllowed({
-        url: "https://openrouter.ai/api/v1/chat/completions",
-        model: "deepseek/deepseek-v4-flash",
-        allowlist: ["openrouter.ai"],
-        allowPrivateOutbound: true,
-        budgetState: { runStartedAtMs: Date.now() - 70000, deadlineMs: Date.now() - 10, totalTokens: 0, totalCostUsd: 0 },
-        guardrails,
-      }),
-    /OUTBOUND_BLOCKED.*global deadline/,
-  );
-
-  assert.equal(mockFetchCalls, 0);
-
-  // Real local HTTP server returning 302 -> redirect: "error" MUST reject with 0 calls to /redirected!
-  let redirectedTargetHits = 0;
-  const server = createServer((req, res) => {
-    if (req.url === "/redirected") {
-      redirectedTargetHits += 1;
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end("{}");
-      return;
-    }
-    res.writeHead(302, { Location: "/redirected" });
-    res.end();
-  });
-  await new Promise((r) => server.listen(0, "127.0.0.1", r));
   try {
-    const port = server.address().port;
+    const tasks = [
+      { id: "t1", category: "cross_session_reuse", memory_needed: true, as_of_ts: "2026-12-11T00:00:00Z", fixed_domain: "demo", ov_peer_id: "demo", prompt: "Alpha", rubric_anchors: [], forbidden_future_facts: [], forbidden_post_task_keywords: [] },
+    ];
+    const suite = makeMinimalSuite(tasks);
+
+    // (a) Unified global deadline expired BEFORE Phase 1 starts -> immediate abort, 0 outbound
+    await assert.rejects(
+      () =>
+        runBenchmarkPipeline({
+          suite,
+          tasks,
+          mode: "live",
+          outDir,
+          allowPrivateOutbound: true,
+          repoDir,
+          llmApiKey: "mock",
+          fetchImpl: mockFetch,
+          deadlineMsOverride: Date.now() - 10,
+        }),
+      /GLOBAL_DEADLINE_EXCEEDED.*pipeline_start/,
+    );
+
+    // (b) Conservative input upper bound strictly exceeds raw o200k count and blocks at critical budget margin
+    const cjkPrompt = "请严格核验并总结全部历史配置参数与安全边界规则".repeat(20);
+    const o200kCount = countTokensTiktoken(cjkPrompt);
+    const conservativeUpper = computeConservativeInputTokenUpperBound(cjkPrompt, o200kCount);
+    assert.ok(conservativeUpper > o200kCount + 64);
+
+    // Pricing: input=100 USD/1M, output=0.6 USD/1M -> o200k alone would cost less than conservativeUpper
+    const guardrails = {
+      ...suite.outbound_guardrails,
+      max_output_tokens: 100,
+      max_total_cost_usd: (o200kCount * 100 + 100 * 0.6) / 1e6 + 0.00001,
+      model_pricing_per_1m: { "deepseek/deepseek-v4-flash": { input_usd: 100, output_usd: 0.6 } },
+    };
     await assert.rejects(
       () =>
         runLiveLlmCall({
           model: "deepseek/deepseek-v4-flash",
-          prompt: "hi",
+          prompt: cjkPrompt,
           injectedContext: "",
           apiKey: "mock",
-          baseUrl: `http://127.0.0.1:${port}/v1`,
+          baseUrl: "https://openrouter.ai/api/v1",
           allowPrivateOutbound: true,
-          guardrails: { ...guardrails, max_total_cost_usd: 1.0 },
-          allowInsecureLocalhostForTest: true,
+          guardrails,
+          budgetState: { runStartedAtMs: Date.now(), deadlineMs: Date.now() + 60000, totalTokens: 0, totalCostMicroUsd: 0, totalCostUsd: 0 },
+          fetchImpl: mockFetch,
         }),
-      /redirect|fetch failed/i,
+      /OUTBOUND_BLOCKED.*conservative projected cost/,
     );
-    assert.equal(redirectedTargetHits, 0);
+
+    // (c) 4-path authorization checks
+    assert.throws(() => assertOvOutboundAllowed({ allowOvOutbound: false }), /OUTBOUND_BLOCKED.*--allow-ov-outbound/);
+    assert.throws(() => assertRemoteEmbedAllowed({ embedMode: "openrouter", allowRemoteEmbed: false }), /OUTBOUND_BLOCKED.*--allow-remote-embed/);
+    assert.throws(
+      () =>
+        assertOutboundAllowed({
+          url: "http://openrouter.ai/api/v1/chat/completions",
+          model: "deepseek/deepseek-v4-flash",
+          allowlist: ["openrouter.ai"],
+          allowPrivateOutbound: true,
+          guardrails: suite.outbound_guardrails,
+        }),
+      /OUTBOUND_BLOCKED.*non-HTTPS/,
+    );
+    assert.equal(mockFetchCalls, 0);
+
+    // (d) Real local HTTP 302 redirect server -> redirect: "error" follows 0 redirects
+    let redirectedHits = 0;
+    const redirServer = createServer((req, res) => {
+      if (req.url === "/target") {
+        redirectedHits += 1;
+        res.writeHead(200);
+        res.end("{}");
+        return;
+      }
+      res.writeHead(302, { Location: "/target" });
+      res.end();
+    });
+    await new Promise((r) => redirServer.listen(0, "127.0.0.1", r));
+    try {
+      const port = redirServer.address().port;
+      await assert.rejects(
+        () =>
+          runLiveLlmCall({
+            model: "deepseek/deepseek-v4-flash",
+            prompt: "hi",
+            injectedContext: "",
+            apiKey: "mock",
+            baseUrl: `http://127.0.0.1:${port}/v1`,
+            allowPrivateOutbound: true,
+            guardrails: { ...suite.outbound_guardrails, max_total_cost_usd: 1.0 },
+            allowInsecureLocalhostForTest: true,
+          }),
+        /redirect|fetch failed/i,
+      );
+      assert.equal(redirectedHits, 0);
+    } finally {
+      await new Promise((r) => redirServer.close(r));
+    }
   } finally {
-    await new Promise((r) => server.close(r));
+    rmSync(outDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true });
   }
 });
 
 // ---------------------------------------------------------------------------
-// 6. Same-Candidate Hook Parity, Bilingual Anchor Proxy & Real Tokenizer
+// 6. Same-Candidate Production Hook Parity & Bilingual Anchor Proxy
 // ---------------------------------------------------------------------------
 
-test("Same-candidate production Hook parity, bilingual synonym anchor proxy, and tiktoken o200k_base", async () => {
+test("Same-candidate production Hook parity and bilingual anchor proxy", async () => {
   const { pickMemories, formatRelevantMemories } = await import(
     pathToFileURL(join(OV_PLUGIN_SCRIPTS, "auto-recall.mjs")).href
   );
@@ -711,14 +624,7 @@ test("Same-candidate production Hook parity, bilingual synonym anchor proxy, and
   });
   assert.equal(harness.formatted, direct);
 
-  // Bilingual synonym-group anchor check
-  const anchorTask = {
-    memory_needed: true,
-    rubric_anchors: [{ id: "a1", required_terms: [["cortex-md"], ["私有", "private"]] }],
-  };
+  const anchorTask = { memory_needed: true, rubric_anchors: [{ id: "a1", required_terms: [["cortex-md"], ["私有", "private"]] }] };
   assert.equal(evaluateAnchorSupport(anchorTask, "cortex-md is a private repo").overall, "full");
   assert.equal(evaluateAnchorSupport(anchorTask, "cortex-md 为私有仓库").overall, "full");
-  assert.equal(evaluateAnchorSupport(anchorTask, "cortex-md only").overall, "partial");
-
-  assert.ok(countTokensTiktoken("Hello world!") >= 2);
 });

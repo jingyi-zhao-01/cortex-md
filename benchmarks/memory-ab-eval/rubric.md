@@ -18,9 +18,10 @@
 
 - **Fixed runtime parity**: Identical LLM model, temperature (`0`), system prompt template, tool set, and token/cost budget across all 3 arms.
 - **Per-task independent anonymization**: For each task `i`, Arms `{A, B, C}` are independently and randomly permuted into `{X, Y, Z}`.
-- **Strict physical directory separation of artifacts**:
-  - `out/grader_pack/` (`0755`): Contains **ONLY** `blind_bundle.json` and `rubric.md`. `blind_bundle.json` holds ONLY `task_id`, `category`, `memory_needed`, `prompt`, `rubric_anchors`, arm-neutral `forbidden_future_facts`, and anonymized candidates (`X`/`Y` for strict 2-arm A/C, or `X`/`Y`/`Z` when Arm B observation is enabled). Zero arm labels, zero keys, zero previews, zero telemetry.
-  - `out/private_audit/` (`0700`, files `0600`): Holds `blind_key.json` (bound to `blind_bundle_sha256`), `telemetry_meta.json`, and full run diagnostics (`dry-run-results.json` / `live-results.json`).
+- **Strict physical directory & account-level separation of artifacts**:
+  - `--grader-dir` (default `out/grader_pack/`, `0755`): Contains **ONLY** `blind_bundle.json`, `rubric.md`, and `pack_manifest.json` (recording SHA-256 of every file in the grader pack). In formal blind runs, isolate `--grader-dir` and `--private-dir` by OS account/permissions so the grader has read access ONLY to `grader_pack/`.
+  - `--private-dir` (default `out/private_audit/`, `0700`, files `0600`): Holds `blind_key.json` (bound to `pack_manifest_sha256` & `blind_bundle_sha256`), `telemetry_meta.json`, and full run diagnostics.
+  - **Complete Arm B separation**: Strict A/C `grader_pack/` ALWAYS contains ONLY Arm A & Arm C (`X`/`Y`). If `--allow-ov-outbound` is enabled, Arm B outputs to a completely separate `arm_b_observation/` directory tree and is NEVER mixed into A/C `grader_pack/`.
 
 ---
 
@@ -46,7 +47,9 @@ To unlock Stage 2 unblinding, save completed blind scores in `blind_scores.json`
   "reviewer": "reviewer-handle",
   "scored_at": "2026-12-12T15:00:00Z",
   "locked": true,
+  "pack_manifest_sha256": "<64-char sha256 of grader_pack/pack_manifest.json>",
   "blind_bundle_sha256": "<64-char sha256 of grader_pack/blind_bundle.json>",
+  "grades_sha256": "<64-char sha256 of canonical JSON of scores>",
   "scores": {
     "cs-01": {
       "X": { "correctness": 3, "constraints": 3, "evidence": 2, "misdirection": 0, "notes": "" },

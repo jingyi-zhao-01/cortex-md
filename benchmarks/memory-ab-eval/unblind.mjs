@@ -1,24 +1,22 @@
 #!/usr/bin/env node
 
 /**
- * Stage 2 — SHA-256-Bound Hard-Locked Unblinder & Paired Metrics Merger (`unblind.mjs`)
- *
- * Dynamically supports BOTH 2-arm (`X/Y`, strict A/C paired) and 3-arm (`X/Y/Z`).
+ * Stage 2 — Full-Pack Manifest & Immutable Grades Hard-Locked Unblinder (`unblind.mjs`)
  *
  * Hard Security Lock (evaluated STRICTLY BEFORE opening `blind_key.json`):
- *   1. Verifies `--key` path is strictly inside the authorized `--private-dir` (no traversal).
- *   2. Computes live SHA-256 of `blind_bundle.json` raw bytes.
- *   3. Verifies `blind_scores.json` exists, has `locked === true`, and `blind_bundle_sha256`
- *      matches the actual bundle SHA-256 (detects bundle or score tampering).
- *   4. Verifies every `task_id` and every candidate label (`X/Y` or `X/Y/Z`) has valid
- *      integer scores across all 4 rubric dimensions.
- *   5. ONLY THEN reads `blind_key.json` and merges paired accuracy, win/tie/loss,
- *      end-to-end latency, total token reduction, and real API cost.
+ *   1. Key path confinement inside authorized `--private-dir` (no path traversal / symlink escape).
+ *   2. Verifies `pack_manifest.json` SHA-256 === `scoresDoc.pack_manifest_sha256`.
+ *   3. Re-hashes EVERY file listed in `pack_manifest.json` (`blind_bundle.json`, `rubric.md`, ...)
+ *      on disk — tampering even 1 byte of `rubric.md` aborts with 0 reads of `blind_key.json`.
+ *   4. Verifies `scoresDoc.locked === true`, `scoresDoc.blind_bundle_sha256`, and immutable
+ *      `scoresDoc.grades_sha256 === computeGradesSha256(scoresDoc.scores)`.
+ *   5. Verifies every task & candidate label (`X`, `X/Y`, or `X/Y/Z`) has valid integer scores.
+ *   6. ONLY THEN reads `blind_key.json` and computes paired accuracy, win/tie/loss, and token reduction.
  */
 
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { dirname, resolve, sep } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const DIM_RANGES = {
@@ -32,13 +30,25 @@ export function sha256Buffer(buf) {
   return createHash("sha256").update(buf).digest("hex");
 }
 
-export function getBundleLabels(bundle) {
-  if (Array.isArray(bundle?.arm_labels) && bundle.arm_labels.length >= 2) {
-    return bundle.arm_labels;
+function canonicalize(value) {
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const k of Object.keys(value).sort()) out[k] = canonicalize(value[k]);
+    return out;
   }
+  return value;
+}
+
+export function computeGradesSha256(scoresMap) {
+  return sha256Buffer(Buffer.from(JSON.stringify(canonicalize(scoresMap || {})), "utf-8"));
+}
+
+export function getBundleLabels(bundle) {
+  if (Array.isArray(bundle?.arm_labels) && bundle.arm_labels.length >= 1) return bundle.arm_labels;
   const first = bundle?.tasks?.[0]?.candidates;
   if (first && typeof first === "object") return Object.keys(first);
-  return ["X", "Y", "Z"];
+  return ["X", "Y"];
 }
 
 export function assertPathInsideDir(targetPath, allowedDir) {
@@ -52,7 +62,42 @@ export function assertPathInsideDir(targetPath, allowedDir) {
   }
 }
 
-export function validateBlindScores(bundle, scoresDoc, expectedBundleSha256 = null) {
+export function verifyGraderPackManifest({ graderDir, readFileFn = readFileSync }) {
+  const manifestPath = join(graderDir, "pack_manifest.json");
+  if (!existsSync(manifestPath)) {
+    throw new Error(`UNBLIND_LOCKED: missing pack_manifest.json in "${graderDir}"`);
+  }
+  const manifestBuf = readFileFn(manifestPath);
+  const packManifestSha256 = sha256Buffer(manifestBuf);
+  const manifest = JSON.parse(manifestBuf.toString("utf-8"));
+
+  if (!manifest?.files || typeof manifest.files !== "object" || !manifest.files["blind_bundle.json"]) {
+    throw new Error("UNBLIND_LOCKED: pack_manifest.json missing files['blind_bundle.json']");
+  }
+
+  for (const [relFile, expectedSha] of Object.entries(manifest.files)) {
+    const fullPath = join(graderDir, relFile);
+    assertPathInsideDir(fullPath, graderDir);
+    if (!existsSync(fullPath)) {
+      throw new Error(`UNBLIND_LOCKED: manifest file missing on disk: ${relFile}`);
+    }
+    const actualSha = sha256Buffer(readFileFn(fullPath));
+    if (actualSha !== expectedSha) {
+      throw new Error(
+        `UNBLIND_LOCKED: grader_pack file tampered: "${relFile}" sha256="${actualSha}" != manifest="${expectedSha}"`,
+      );
+    }
+  }
+
+  return {
+    manifestPath,
+    packManifestSha256,
+    bundleSha256: manifest.files["blind_bundle.json"],
+    manifest,
+  };
+}
+
+export function validateBlindScores(bundle, scoresDoc, { expectedBundleSha256 = null, expectedPackManifestSha256 = null } = {}) {
   const errors = [];
   if (!scoresDoc || typeof scoresDoc !== "object") {
     return { valid: false, errors: ["blind_scores.json must be a JSON object"] };
@@ -66,16 +111,22 @@ export function validateBlindScores(bundle, scoresDoc, expectedBundleSha256 = nu
   if (typeof scoresDoc.scored_at !== "string" || Number.isNaN(Date.parse(scoresDoc.scored_at))) {
     errors.push("Missing valid ISO timestamp `scored_at`");
   }
-  if (expectedBundleSha256) {
-    if (scoresDoc.blind_bundle_sha256 !== expectedBundleSha256) {
-      errors.push(
-        `Bundle digest mismatch: scores.blind_bundle_sha256="${scoresDoc.blind_bundle_sha256}" != actual="${expectedBundleSha256}"`,
-      );
-    }
-  } else if (typeof scoresDoc.blind_bundle_sha256 !== "string" || scoresDoc.blind_bundle_sha256.length !== 64) {
-    errors.push("Missing 64-char hex `blind_bundle_sha256`");
+  if (expectedPackManifestSha256 && scoresDoc.pack_manifest_sha256 !== expectedPackManifestSha256) {
+    errors.push(
+      `Pack manifest digest mismatch: scores.pack_manifest_sha256="${scoresDoc.pack_manifest_sha256}" != actual="${expectedPackManifestSha256}"`,
+    );
   }
-
+  if (expectedBundleSha256 && scoresDoc.blind_bundle_sha256 !== expectedBundleSha256) {
+    errors.push(
+      `Bundle digest mismatch: scores.blind_bundle_sha256="${scoresDoc.blind_bundle_sha256}" != actual="${expectedBundleSha256}"`,
+    );
+  }
+  const actualGradesSha = computeGradesSha256(scoresDoc.scores);
+  if (scoresDoc.grades_sha256 !== actualGradesSha) {
+    errors.push(
+      `Immutable grades digest mismatch: scores.grades_sha256="${scoresDoc.grades_sha256}" != actual="${actualGradesSha}"`,
+    );
+  }
   if (!scoresDoc.scores || typeof scoresDoc.scores !== "object") {
     errors.push("Missing `scores` map keyed by task_id");
     return { valid: false, errors };
@@ -111,8 +162,16 @@ function scoreTotal(s) {
   return s.correctness + s.constraints + s.evidence + s.misdirection;
 }
 
-export function mergeUnblinded({ bundle, keyDoc, telemetryDoc, scoresDoc, expectedBundleSha256 = null, accuracyPassThreshold = 6 }) {
-  const check = validateBlindScores(bundle, scoresDoc, expectedBundleSha256);
+export function mergeUnblinded({
+  bundle,
+  keyDoc,
+  telemetryDoc,
+  scoresDoc,
+  expectedBundleSha256 = null,
+  expectedPackManifestSha256 = null,
+  accuracyPassThreshold = 6,
+}) {
+  const check = validateBlindScores(bundle, scoresDoc, { expectedBundleSha256, expectedPackManifestSha256 });
   if (!check.valid) {
     throw new Error(`UNBLIND_LOCKED: blind scores incomplete or invalid:\n- ${check.errors.join("\n- ")}`);
   }
@@ -161,26 +220,28 @@ export function mergeUnblinded({ bundle, keyDoc, telemetryDoc, scoresDoc, expect
       armTaskCounts[armName] = (armTaskCounts[armName] || 0) + 1;
     }
 
-    const scoreA = armScores.arm_a_no_memory?.total ?? 0;
-    const scoreC = armScores.arm_c_cortex_md?.total ?? 0;
-    const deltaCA = scoreC - scoreA;
-    pairedAC.qualityDeltas.push(deltaCA);
-    if (deltaCA > 0) pairedAC.wins += 1;
-    else if (deltaCA < 0) pairedAC.losses += 1;
-    else pairedAC.ties += 1;
+    const hasAC = Boolean(armScores.arm_a_no_memory && armScores.arm_c_cortex_md);
+    let deltaCA = null;
+    if (hasAC) {
+      deltaCA = armScores.arm_c_cortex_md.total - armScores.arm_a_no_memory.total;
+      pairedAC.qualityDeltas.push(deltaCA);
+      if (deltaCA > 0) pairedAC.wins += 1;
+      else if (deltaCA < 0) pairedAC.losses += 1;
+      else pairedAC.ties += 1;
 
-    if (!byCategory[task.category]) {
-      byCategory[task.category] = { wins_c_vs_a: 0, ties_c_vs_a: 0, losses_c_vs_a: 0, count: 0 };
+      if (!byCategory[task.category]) {
+        byCategory[task.category] = { wins_c_vs_a: 0, ties_c_vs_a: 0, losses_c_vs_a: 0, count: 0 };
+      }
+      byCategory[task.category].count += 1;
+      if (deltaCA > 0) byCategory[task.category].wins_c_vs_a += 1;
+      else if (deltaCA < 0) byCategory[task.category].losses_c_vs_a += 1;
+      else byCategory[task.category].ties_c_vs_a += 1;
     }
-    byCategory[task.category].count += 1;
-    if (deltaCA > 0) byCategory[task.category].wins_c_vs_a += 1;
-    else if (deltaCA < 0) byCategory[task.category].losses_c_vs_a += 1;
-    else byCategory[task.category].ties_c_vs_a += 1;
 
     const tokA = tel.arms?.arm_a_no_memory?.api_total_tokens ?? null;
     const tokC = tel.arms?.arm_c_cortex_md?.api_total_tokens ?? null;
     let tokenReductionPct = null;
-    if (task.memory_needed && typeof tokA === "number" && tokA > 0 && typeof tokC === "number") {
+    if (hasAC && task.memory_needed && typeof tokA === "number" && tokA > 0 && typeof tokC === "number") {
       tokenReductionPct = Math.round(((tokA - tokC) / tokA) * 10000) / 10000;
       pairedAC.memTokenReductionPcts.push(tokenReductionPct);
       pairedAC.sumMemTokensA += tokA;
@@ -195,8 +256,7 @@ export function mergeUnblinded({ bundle, keyDoc, telemetryDoc, scoresDoc, expect
       task_id: task.task_id,
       category: task.category,
       memory_needed: task.memory_needed,
-      strict_paired_ac: true,
-      ov_comparison_group: labels.length === 3 ? "non_strict_ov_observation" : "disabled_offline",
+      pack_type: bundle.pack_type || "strict_paired_ac",
       scores: armScores,
       paired_c_vs_a_quality_delta: deltaCA,
       paired_c_vs_a_token_reduction_pct: tokenReductionPct,
@@ -229,9 +289,12 @@ export function mergeUnblinded({ bundle, keyDoc, telemetryDoc, scoresDoc, expect
     unblinded_at: new Date().toISOString(),
     reviewer: scoresDoc.reviewer,
     scored_at: scoresDoc.scored_at,
+    pack_type: bundle.pack_type || "strict_paired_ac",
     arm_count: labels.length,
     arm_labels: labels,
+    pack_manifest_sha256: expectedPackManifestSha256 || scoresDoc.pack_manifest_sha256,
     blind_bundle_sha256: expectedBundleSha256 || scoresDoc.blind_bundle_sha256,
+    grades_sha256: scoresDoc.grades_sha256,
     pilot_notice: bundle.pilot_notice,
     accuracy_by_arm: accuracyByArm,
     strict_paired_ac_summary: {
@@ -252,8 +315,9 @@ export function mergeUnblinded({ bundle, keyDoc, telemetryDoc, scoresDoc, expect
 }
 
 /**
- * File-level hard-locked entrypoint: validates lock, SHA-256 digest, and key path
- * confinement STRICTLY BEFORE reading `blind_key.json` from disk.
+ * File-level hard-locked entrypoint: verifies key path confinement, full-pack
+ * `pack_manifest.json` + all grader_pack file hashes (including `rubric.md`),
+ * `locked: true`, and `grades_sha256` STRICTLY BEFORE reading `blind_key.json`.
  */
 export function unblindFromFiles({
   bundlePath,
@@ -269,18 +333,23 @@ export function unblindFromFiles({
   const effectivePrivateDir = privateDir || dirname(telemetryPath);
   assertPathInsideDir(keyPath, effectivePrivateDir);
 
-  const bundleBuf = readFileFn(bundlePath);
-  const actualBundleSha256 = sha256Buffer(bundleBuf);
-  const bundle = JSON.parse(bundleBuf.toString("utf-8"));
+  // 1. Verify EVERY file in grader_pack/ via pack_manifest.json (catches rubric.md or bundle tampering!)
+  const graderDir = dirname(bundlePath);
+  const { packManifestSha256, bundleSha256 } = verifyGraderPackManifest({ graderDir, readFileFn });
+
+  const bundle = JSON.parse(readFileFn(bundlePath, "utf-8"));
   const scoresDoc = JSON.parse(readFileFn(scoresPath, "utf-8"));
 
-  // Hard lock check BEFORE reading blind_key.json!
-  const check = validateBlindScores(bundle, scoresDoc, actualBundleSha256);
+  // 2. Verify locked + manifest digest + bundle digest + immutable grades_sha256 BEFORE reading blind_key.json!
+  const check = validateBlindScores(bundle, scoresDoc, {
+    expectedBundleSha256: bundleSha256,
+    expectedPackManifestSha256: packManifestSha256,
+  });
   if (!check.valid) {
     throw new Error(`UNBLIND_LOCKED: refusing to read blind_key.json:\n- ${check.errors.join("\n- ")}`);
   }
 
-  // Only reached after lock + SHA-256 + path confinement all pass
+  // 3. ONLY reached after all integrity & lock checks pass
   const keyDoc = JSON.parse(readFileFn(keyPath, "utf-8"));
   const telemetryDoc = JSON.parse(readFileFn(telemetryPath, "utf-8"));
 
@@ -289,7 +358,8 @@ export function unblindFromFiles({
     keyDoc,
     telemetryDoc,
     scoresDoc,
-    expectedBundleSha256: actualBundleSha256,
+    expectedBundleSha256: bundleSha256,
+    expectedPackManifestSha256: packManifestSha256,
   });
 }
 
@@ -330,6 +400,7 @@ if (isMain) {
       {
         ok: true,
         out: args.out,
+        pack_type: report.pack_type,
         arm_count: report.arm_count,
         accuracy_by_arm: report.accuracy_by_arm,
         strict_paired_ac_summary: report.strict_paired_ac_summary,

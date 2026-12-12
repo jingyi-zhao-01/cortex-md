@@ -1,23 +1,20 @@
 #!/usr/bin/env node
 
 /**
- * Step 2 — Leak-Free Memory Benchmark Harness (Strict 2-Arm A/C + Optional Arm B Observation)
+ * Step 2 — Leak-Free Memory Benchmark Harness (Strict 2-Arm A/C + Isolated Arm B Observation)
  *
- * Hardened Architecture:
- *   - Default `--dry-run` is 100% OFFLINE (zero outbound calls): local-hash-256 from-scratch
- *     rebuild from git commit <= as_of_ts, frozen historical aliases, Arm B disabled unless
- *     `--allow-ov-outbound` is explicitly passed, remote embed disabled unless `--allow-remote-embed`.
- *   - Per-task isolated SQLite copy during recall: zero exposure write-back to baseline store,
- *     guaranteeing 100% forward-vs-reverse task-order invariance.
- *   - Strict two-phase gate: Phase 1 runs 100% offline pre-flight across ALL tasks (1..N);
- *     Phase 2 (LLM outbound) is unreachable if ANY task (including #N) fails Phase 1.
- *   - Outbound guardrails: HTTPS-only + host allowlist + model allowlist + `redirect: "error"` +
- *     pre-request (input + max_output) cost/token reservation + unified global deadline +
- *     explicit `--allow-private-outbound`.
- *   - Physical output isolation:
- *       * `out/grader_pack/` (0755): ONLY `blind_bundle.json` + `rubric.md`
- *       * `out/private_audit/` (0700, files 0600): `blind_key.json`, `telemetry_meta.json`, results
- *   - Dynamic 2-arm (`X/Y`) and 3-arm (`X/Y/Z`) anonymization & unblinding support.
+ * Rev.4 Hardening:
+ *   1. Offline `tiktoken` vocab pre-check: locates `o200k_base` cache file and verifies exact
+ *      SHA-256 (`446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d`) BEFORE
+ *      spawning Python / loading `tiktoken` — never triggers automatic network downloads.
+ *   2. Unified global deadline enforced from process start (Phase 1 store build -> every
+ *      recall -> Phase 2 LLM calls & socket timeout).
+ *   3. Conservative input token upper bound + `max_output_tokens` in integer micro-USD (ceil)
+ *      so real API cost never exceeds budget cap.
+ *   4. Physical `--grader-dir` / `--private-dir` separation + full-pack `pack_manifest.json`
+ *      SHA-256 binding (`blind_bundle.json` + `rubric.md`).
+ *   5. Complete Arm B isolation: strict A/C `grader_pack/` ALWAYS contains ONLY Arm A & Arm C
+ *      (`X/Y`); optional Arm B writes strictly to its own `arm_b_observation/` directory tree.
  */
 
 import { execFile, execFileSync, spawnSync } from "node:child_process";
@@ -50,6 +47,9 @@ const RUBRIC_PATH = join(__dirname, "rubric.md");
 const OV_PLUGIN_SCRIPTS = join(HOME, ".gemini", "config", "plugins", "openviking-memory", "scripts");
 const CORTEX_PLUGIN_SCRIPTS = join(HOME, ".gemini", "config", "plugins", "cortex-md-memory", "scripts");
 
+export const O200K_CACHE_KEY = "fb374d419588a4632f3f557e76b4b70aebbca790";
+export const O200K_EXPECTED_SHA256 = "446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d";
+
 // ---------------------------------------------------------------------------
 // CLI argument parsing
 // ---------------------------------------------------------------------------
@@ -59,6 +59,8 @@ export function parseArgs(argv) {
     mode: "dry-run",
     tasksPath: join(__dirname, "tasks.json"),
     outDir: join(__dirname, "out"),
+    graderDir: null,
+    privateDir: null,
     model: process.env.EVAL_MODEL || "deepseek/deepseek-v4-flash",
     keepTemp: false,
     allowPrivateOutbound: false,
@@ -72,6 +74,8 @@ export function parseArgs(argv) {
     else if (a === "--live") args.mode = "live";
     else if (a === "--tasks" && argv[i + 1]) args.tasksPath = resolve(argv[++i]);
     else if (a === "--out" && argv[i + 1]) args.outDir = resolve(argv[++i]);
+    else if (a === "--grader-dir" && argv[i + 1]) args.graderDir = resolve(argv[++i]);
+    else if (a === "--private-dir" && argv[i + 1]) args.privateDir = resolve(argv[++i]);
     else if (a === "--model" && argv[i + 1]) args.model = argv[++i];
     else if (a === "--keep-temp") args.keepTemp = true;
     else if (a === "--allow-private-outbound") args.allowPrivateOutbound = true;
@@ -82,7 +86,7 @@ export function parseArgs(argv) {
       args.onlyTaskIds = new Set(argv[++i].split(",").map((s) => s.trim()).filter(Boolean));
     } else if (a === "-h" || a === "--help") {
       console.log(
-        "Usage: node run_eval.mjs [--dry-run | --live --allow-private-outbound] [--allow-ov-outbound] [--allow-remote-embed] [--tasks tasks.json] [--out dir] [--model id] [--task id1,id2] [--keep-temp]",
+        "Usage: node run_eval.mjs [--dry-run | --live --allow-private-outbound] [--grader-dir dir] [--private-dir dir] [--allow-ov-outbound] [--allow-remote-embed] [--tasks tasks.json] [--out dir] [--model id] [--task id1,id2] [--keep-temp]",
       );
       process.exit(0);
     }
@@ -91,11 +95,52 @@ export function parseArgs(argv) {
 }
 
 // ---------------------------------------------------------------------------
-// Real Tokenizer (tiktoken:o200k_base via Python) & stats helpers
+// Offline Tiktoken Vocab Pre-Check (NEVER triggers automatic network download)
 // ---------------------------------------------------------------------------
 
-export function countTokensBatchTiktoken(texts, encoding = "o200k_base") {
+export function sha256Hex(data) {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+export function verifyOfflineTiktokenVocab({ encoding = "o200k_base", cacheDir = null } = {}) {
+  if (encoding !== "o200k_base") {
+    throw new Error(`OFFLINE_TIKTOKEN_VOCAB_INVALID: unsupported encoding "${encoding}" (expected o200k_base)`);
+  }
+
+  const explicitDir = cacheDir || process.env.TIKTOKEN_CACHE_DIR || null;
+  const candidateDirs = explicitDir
+    ? [explicitDir]
+    : [
+        process.env.DATA_GYM_CACHE_DIR,
+        join(__dirname, ".tiktoken-cache"),
+        join(HOME, ".cache", "tiktoken"),
+        join(tmpdir(), "data-gym-cache"),
+      ].filter(Boolean);
+
+  let foundPath = null;
+  let actualSha = null;
+  for (const dir of candidateDirs) {
+    const p = join(dir, O200K_CACHE_KEY);
+    if (existsSync(p)) {
+      foundPath = p;
+      actualSha = sha256Hex(readFileSync(p));
+      if (actualSha === O200K_EXPECTED_SHA256) {
+        return { ok: true, cacheDir: dir, filePath: p, sha256: actualSha };
+      }
+      throw new Error(
+        `OFFLINE_TIKTOKEN_VOCAB_INVALID: corrupted o200k_base vocab at "${p}" (sha256=${actualSha} != expected=${O200K_EXPECTED_SHA256}); refusing to load tiktoken`,
+      );
+    }
+  }
+
+  throw new Error(
+    `OFFLINE_TIKTOKEN_VOCAB_INVALID: o200k_base vocab (${O200K_CACHE_KEY}) missing in [${candidateDirs.join(", ")}]; pre-seed offline cache and set TIKTOKEN_CACHE_DIR — refusing to trigger tiktoken network download`,
+  );
+}
+
+export function countTokensBatchTiktoken(texts, encoding = "o200k_base", { cacheDir = null } = {}) {
   if (!Array.isArray(texts) || texts.length === 0) return [];
+  const verified = verifyOfflineTiktokenVocab({ encoding, cacheDir });
   const pyCode = [
     "import json, sys, tiktoken",
     "payload = json.load(sys.stdin)",
@@ -107,6 +152,11 @@ export function countTokensBatchTiktoken(texts, encoding = "o200k_base") {
     input: JSON.stringify({ encoding, texts }),
     encoding: "utf-8",
     maxBuffer: 16 * 1024 * 1024,
+    env: {
+      ...process.env,
+      TIKTOKEN_CACHE_DIR: verified.cacheDir,
+      DATA_GYM_CACHE_DIR: verified.cacheDir,
+    },
   });
   if (res.status !== 0) {
     throw new Error(`tiktoken (${encoding}) failed: ${res.stderr || res.error?.message}`);
@@ -114,9 +164,33 @@ export function countTokensBatchTiktoken(texts, encoding = "o200k_base") {
   return JSON.parse(res.stdout);
 }
 
-export function countTokensTiktoken(text, encoding = "o200k_base") {
-  return countTokensBatchTiktoken([text || ""], encoding)[0];
+export function countTokensTiktoken(text, encoding = "o200k_base", opts = {}) {
+  return countTokensBatchTiktoken([text || ""], encoding, opts)[0];
 }
+
+// ---------------------------------------------------------------------------
+// Conservative Input Token Upper Bound & Integer Micro-USD Cost Reservation
+// ---------------------------------------------------------------------------
+
+export function computeConservativeInputTokenUpperBound(text, o200kCount) {
+  const s = String(text || "");
+  const utf8Bytes = Buffer.byteLength(s, "utf8");
+  const cjkChars = (s.match(/[\u3000-\u9fff\uf900-\ufaff]/g) || []).length;
+  const asciiChars = Math.max(0, s.length - cjkChars);
+  const framingOverhead = 64;
+  return Math.ceil(Math.max(o200kCount * 1.25, utf8Bytes / 2, cjkChars * 2 + asciiChars / 3)) + framingOverhead;
+}
+
+export function computeConservativeReservedMicroUsd({ conservativeInputTokens, maxOutputTokens, pricing }) {
+  // pricing is USD per 1,000,000 tokens -> exact micro-USD per token!
+  const rawMicroUsd =
+    Math.max(0, conservativeInputTokens) * pricing.input_usd + Math.max(0, maxOutputTokens) * pricing.output_usd;
+  return Math.ceil(rawMicroUsd);
+}
+
+// ---------------------------------------------------------------------------
+// Helpers: env, stats, frontmatter, leak scan
+// ---------------------------------------------------------------------------
 
 function loadEnvFileQuiet(filePath) {
   const out = {};
@@ -155,10 +229,6 @@ export function median(values) {
 export function mean(values) {
   if (!values.length) return 0;
   return Math.round((values.reduce((s, v) => s + v, 0) / values.length) * 100) / 100;
-}
-
-export function sha256Hex(str) {
-  return createHash("sha256").update(String(str)).digest("hex");
 }
 
 function walkMarkdownFiles(rootDir) {
@@ -213,8 +283,14 @@ export function detectKeywordLeaks(text, keywords) {
 }
 
 // ---------------------------------------------------------------------------
-// Outbound Safety Guardrails (HTTPS, Allowlist, Model, Cost Reservation, Deadline)
+// Unified Global Deadline & Outbound Safety Guardrails
 // ---------------------------------------------------------------------------
+
+export function assertWithinDeadline(budgetState, stage = "pipeline") {
+  if (budgetState?.deadlineMs && Date.now() >= budgetState.deadlineMs) {
+    throw new Error(`GLOBAL_DEADLINE_EXCEEDED: unified deadline expired at stage="${stage}"`);
+  }
+}
 
 export function getModelPricing(model, guardrails = {}) {
   const map = guardrails.model_pricing_per_1m || {};
@@ -229,7 +305,7 @@ export function assertOutboundAllowed({
   modelAllowlist = null,
   allowPrivateOutbound = false,
   isPrivateContext = false,
-  estimatedInputTokens = 0,
+  conservativeInputTokens = 0,
   maxOutputTokens = 0,
   budgetState = null,
   guardrails = {},
@@ -258,7 +334,9 @@ export function assertOutboundAllowed({
   const effectiveModelAllowlist = modelAllowlist || guardrails.llm_model_allowlist || null;
   if (model && Array.isArray(effectiveModelAllowlist) && effectiveModelAllowlist.length > 0) {
     if (!effectiveModelAllowlist.includes(model)) {
-      throw new Error(`OUTBOUND_BLOCKED: model "${model}" is not in llm_model_allowlist [${effectiveModelAllowlist.join(", ")}]`);
+      throw new Error(
+        `OUTBOUND_BLOCKED: model "${model}" is not in llm_model_allowlist [${effectiveModelAllowlist.join(", ")}]`,
+      );
     }
   }
 
@@ -269,34 +347,32 @@ export function assertOutboundAllowed({
   }
 
   if (budgetState) {
-    const now = Date.now();
-    const deadlineMs =
-      budgetState.deadlineMs ??
-      (guardrails.total_run_timeout_ms ? budgetState.runStartedAtMs + guardrails.total_run_timeout_ms : null);
-    if (deadlineMs !== null && now >= deadlineMs) {
-      throw new Error(`OUTBOUND_BLOCKED: global deadline (${guardrails.total_run_timeout_ms}ms) exceeded`);
-    }
+    assertWithinDeadline(budgetState, "outbound_check");
 
     const pricing = getModelPricing(model, guardrails);
-    const reservedTokens = Math.max(0, estimatedInputTokens) + Math.max(0, maxOutputTokens);
-    const reservedCostUsd =
-      (Math.max(0, estimatedInputTokens) * pricing.input_usd + Math.max(0, maxOutputTokens) * pricing.output_usd) / 1e6;
+    const reservedTokens = Math.max(0, conservativeInputTokens) + Math.max(0, maxOutputTokens);
+    const reservedMicroUsd = computeConservativeReservedMicroUsd({
+      conservativeInputTokens,
+      maxOutputTokens,
+      pricing,
+    });
+    const spentMicroUsd = budgetState.totalCostMicroUsd ?? Math.ceil((budgetState.totalCostUsd || 0) * 1e6);
 
     if (
       guardrails.max_total_tokens_budget &&
       budgetState.totalTokens + reservedTokens > guardrails.max_total_tokens_budget
     ) {
       throw new Error(
-        `OUTBOUND_BLOCKED: projected tokens (${budgetState.totalTokens} + ${reservedTokens}) exceeds max_total_tokens_budget (${guardrails.max_total_tokens_budget})`,
+        `OUTBOUND_BLOCKED: conservative projected tokens (${budgetState.totalTokens} + ${reservedTokens}) exceeds max_total_tokens_budget (${guardrails.max_total_tokens_budget})`,
       );
     }
-    if (
-      guardrails.max_total_cost_usd &&
-      budgetState.totalCostUsd + reservedCostUsd > guardrails.max_total_cost_usd
-    ) {
-      throw new Error(
-        `OUTBOUND_BLOCKED: projected cost ($${(budgetState.totalCostUsd + reservedCostUsd).toFixed(6)}) exceeds max_total_cost_usd ($${guardrails.max_total_cost_usd})`,
-      );
+    if (guardrails.max_total_cost_usd) {
+      const maxMicroUsd = Math.floor(guardrails.max_total_cost_usd * 1e6);
+      if (spentMicroUsd + reservedMicroUsd > maxMicroUsd) {
+        throw new Error(
+          `OUTBOUND_BLOCKED: conservative projected cost ($${((spentMicroUsd + reservedMicroUsd) / 1e6).toFixed(6)}) exceeds max_total_cost_usd ($${guardrails.max_total_cost_usd})`,
+        );
+      }
     }
   }
 }
@@ -320,9 +396,7 @@ export function assertOvOutboundAllowed({ allowOvOutbound = false }) {
 // ---------------------------------------------------------------------------
 
 export function evaluateAnchorSupport(task, finalInjectedText) {
-  if (!task.memory_needed) {
-    return { applicable: false, overall: "n/a", anchors: [] };
-  }
+  if (!task.memory_needed) return { applicable: false, overall: "n/a", anchors: [] };
   const textLower = String(finalInjectedText || "").toLowerCase();
   const anchors = (task.rubric_anchors || []).map((anchor) => {
     const groups = Array.isArray(anchor.required_terms) ? anchor.required_terms : [];
@@ -368,7 +442,9 @@ export async function buildIsolatedCortexStore({
   allowRemoteEmbed = false,
   cortexBin = CORTEX_BIN,
   frozenAliasesPath = FROZEN_ALIASES_PATH,
+  budgetState = null,
 }) {
+  assertWithinDeadline(budgetState, "build_isolated_store");
   assertRemoteEmbedAllowed({ embedMode, allowRemoteEmbed });
 
   const asOfMs = parseIsoMs(asOfTs);
@@ -386,18 +462,14 @@ export async function buildIsolatedCortexStore({
     ["-C", repoDir, "show", "-s", "--format=%aI", commitSha],
     { encoding: "utf-8" },
   ).trim();
-  const headSha = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], {
-    encoding: "utf-8",
-  }).trim();
+  const headSha = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { encoding: "utf-8" }).trim();
 
   const diffRaw = execFileSync(
     "git",
     ["-C", repoDir, "diff", "--name-status", `${commitSha}..${headSha}`],
     { encoding: "utf-8" },
   ).trim();
-  const postCutoffDiffEntries = diffRaw
-    ? diffRaw.split(/\r?\n/).filter((l) => !l.endsWith("INDEX.md"))
-    : [];
+  const postCutoffDiffEntries = diffRaw ? diffRaw.split(/\r?\n/).filter((l) => !l.endsWith("INDEX.md")) : [];
 
   const shortSha = commitSha.slice(0, 8);
   const tempDir = join(tmpdir(), `cortex-ab-fresh-${shortSha}-${process.pid}-${Date.now()}-${randomInt(1000, 9999)}`);
@@ -410,11 +482,8 @@ export async function buildIsolatedCortexStore({
   );
   if (archiveRes.status !== 0) throw new Error(`git archive failed: ${archiveRes.stderr}`);
 
-  // Wipe any archived .index dir so DB is 100% built from scratch
   rmSync(join(tempDir, ".index"), { recursive: true, force: true });
 
-  // Aliases: use git-archived historical aliases.json ONLY (or static frozen_aliases.json fallback);
-  // NEVER read mutable live ~/.cortex-md/aliases.json!
   const archivedAliasesPath = join(tempDir, "aliases.json");
   let aliasesSource = "git_archive_historical";
   if (!existsSync(archivedAliasesPath)) {
@@ -428,7 +497,6 @@ export async function buildIsolatedCortexStore({
   }
   const aliasesSha256 = sha256Hex(readFileSync(archivedAliasesPath, "utf-8"));
 
-  // Frozen deterministic config.json
   const frozenConfig = {
     embed: { provider: embedMode },
     recall: { vector_timeout_ms: 900, max_tier: "l1" },
@@ -437,7 +505,6 @@ export async function buildIsolatedCortexStore({
   writeFileSync(join(tempDir, "config.json"), frozenConfigStr, "utf-8");
   const frozenConfigSha256 = sha256Hex(frozenConfigStr);
 
-  // 4-Class Anti-Leakage Audit
   const mdFiles = walkMarkdownFiles(tempDir);
   const postRewriteFiles = [];
   const missingTimestampFiles = [];
@@ -462,9 +529,7 @@ export async function buildIsolatedCortexStore({
     }
     const lower = content.toLowerCase();
     for (const kw of globalForbiddenKeywords) {
-      if (kw && lower.includes(kw.toLowerCase())) {
-        corpusLureHits.push({ rel, keyword: kw });
-      }
+      if (kw && lower.includes(kw.toLowerCase())) corpusLureHits.push({ rel, keyword: kw });
     }
   }
 
@@ -476,6 +541,7 @@ export async function buildIsolatedCortexStore({
     ...(embedMode === "local" ? { OPENROUTER_API_KEY: "", CORTEX_MD_LLM_KEY: "" } : {}),
   };
 
+  assertWithinDeadline(budgetState, "sync_isolated_store");
   const syncT0 = performance.now();
   await execFileAsync(cortexBin, ["sync", "--dir", tempDir, "--embed", embedMode], {
     env: childEnv,
@@ -549,11 +615,6 @@ export async function buildIsolatedCortexStore({
   };
 }
 
-/**
- * Creates a disposable per-task copy of `.index/context.sqlite` + symlinks to
- * read-only historical markdown directories so `cortex-md recall` NEVER mutates
- * the baseline store's `access_log` / ACT-R exposure state across tasks.
- */
 function createPerTaskIsolatedDir(baseTempDir, taskId) {
   const safeId = String(taskId).replace(/[^a-z0-9_-]/gi, "_");
   const taskDir = join(tmpdir(), `cortex-ab-task-${safeId}-${process.pid}-${Date.now()}-${randomInt(1000, 9999)}`);
@@ -576,7 +637,9 @@ export async function runArmCCortex({
   cortexBin = CORTEX_BIN,
   countTokensFn = countTokensTiktoken,
   allowRemoteEmbed = false,
+  budgetState = null,
 }) {
+  assertWithinDeadline(budgetState, `arm_c_recall:${task.id}`);
   const embedMode = prodCfg.embed_mode || "local";
   assertRemoteEmbedAllowed({ embedMode, allowRemoteEmbed });
 
@@ -677,7 +740,7 @@ export async function runArmCCortex({
 }
 
 // ---------------------------------------------------------------------------
-// Arm B: Production OpenViking Hook (Independent Non-Strict Observation)
+// Arm B: Production OpenViking Hook (Strictly Isolated Observation Path)
 // ---------------------------------------------------------------------------
 
 export function formatOpenVikingWithProdHook({
@@ -755,7 +818,8 @@ async function createOpenVikingRunner({ allowOvOutbound = false }) {
     return Array.isArray(result?.memories) ? result.memories : [];
   }
 
-  return async function runArmBOpenViking({ task, prodCfg, countTokensFn = countTokensTiktoken }) {
+  return async function runArmBOpenViking({ task, prodCfg, countTokensFn = countTokensTiktoken, budgetState = null }) {
+    assertWithinDeadline(budgetState, `arm_b_recall:${task.id}`);
     const asOfMs = parseIsoMs(task.as_of_ts);
     const peerId = task.ov_peer_id || null;
     const limit = prodCfg.limit || cfg.recallLimit || 4;
@@ -797,9 +861,7 @@ async function createOpenVikingRunner({ allowOvOutbound = false }) {
       const postCutoffDiagnostic = [];
       for (const item of rawAll) {
         const d = extractItemDateDiagnostic(item);
-        if (d.ms !== null && d.ms > asOfMs) {
-          postCutoffDiagnostic.push({ uri: item.uri, date: d.raw, source: d.source });
-        }
+        if (d.ms !== null && d.ms > asOfMs) postCutoffDiagnostic.push({ uri: item.uri, date: d.raw, source: d.source });
       }
 
       const latencyMs = Math.round((performance.now() - t0) * 100) / 100;
@@ -846,7 +908,7 @@ async function createOpenVikingRunner({ allowOvOutbound = false }) {
 }
 
 // ---------------------------------------------------------------------------
-// Live LLM execution (HTTPS + no-redirect + cost reservation + global deadline)
+// Live LLM Execution (Conservative Cost Bound + Unified Deadline + No Redirect)
 // ---------------------------------------------------------------------------
 
 export async function runLiveLlmCall({
@@ -870,8 +932,10 @@ export async function runLiveLlmCall({
     .filter(Boolean)
     .join("\n");
 
+  const fullPromptText = `${systemPrompt}\n${prompt}`;
   const maxOutputTokens = guardrails.max_output_tokens || 800;
-  const estimatedInputTokens = countTokensFn(`${systemPrompt}\n${prompt}`);
+  const o200kProxyTokens = countTokensFn(fullPromptText);
+  const conservativeInputTokens = computeConservativeInputTokenUpperBound(fullPromptText, o200kProxyTokens);
   const endpoint = `${baseUrl.replace(/\/$/, "")}/chat/completions`;
 
   assertOutboundAllowed({
@@ -881,7 +945,7 @@ export async function runLiveLlmCall({
     modelAllowlist: guardrails.llm_model_allowlist || null,
     allowPrivateOutbound,
     isPrivateContext: Boolean(injectedContext),
-    estimatedInputTokens,
+    conservativeInputTokens,
     maxOutputTokens,
     budgetState,
     guardrails,
@@ -892,9 +956,7 @@ export async function runLiveLlmCall({
   let effectiveTimeoutMs = perReqTimeoutMs;
   if (budgetState?.deadlineMs) {
     const remaining = budgetState.deadlineMs - Date.now();
-    if (remaining <= 0) {
-      throw new Error("OUTBOUND_BLOCKED: global deadline expired before request");
-    }
+    if (remaining <= 0) throw new Error("GLOBAL_DEADLINE_EXCEEDED: expired before LLM request");
     effectiveTimeoutMs = Math.min(perReqTimeoutMs, remaining);
   }
 
@@ -936,12 +998,13 @@ export async function runLiveLlmCall({
     const outputTokens = usage.completion_tokens;
     const totalTokens = usage.total_tokens ?? inputTokens + outputTokens;
     const pricing = getModelPricing(model, guardrails);
-    const costUsd =
-      Math.round(((inputTokens * pricing.input_usd + outputTokens * pricing.output_usd) / 1e6) * 1e6) / 1e6;
+    const actualMicroUsd = Math.ceil(inputTokens * pricing.input_usd + outputTokens * pricing.output_usd);
+    const costUsd = actualMicroUsd / 1e6;
 
     if (budgetState) {
       budgetState.totalTokens += totalTokens;
-      budgetState.totalCostUsd += costUsd;
+      budgetState.totalCostMicroUsd = (budgetState.totalCostMicroUsd || 0) + actualMicroUsd;
+      budgetState.totalCostUsd = budgetState.totalCostMicroUsd / 1e6;
     }
 
     return {
@@ -950,6 +1013,7 @@ export async function runLiveLlmCall({
       input_tokens: inputTokens,
       output_tokens: outputTokens,
       total_tokens: totalTokens,
+      cost_micro_usd: actualMicroUsd,
       cost_usd: costUsd,
       tool_calls: 0,
     };
@@ -959,14 +1023,14 @@ export async function runLiveLlmCall({
 }
 
 // ---------------------------------------------------------------------------
-// Dynamic 2-Arm (X/Y) & 3-Arm (X/Y/Z) Anonymization & Physical Output Isolation
+// Strict 2-Arm A/C Pack + Independent Arm B Observation Pack + Full-Pack Manifest
 // ---------------------------------------------------------------------------
 
 const BLIND_LABELS = ["X", "Y", "Z"];
 
 export function shuffleArmsForTask(armKeys) {
-  if (!Array.isArray(armKeys) || armKeys.length < 2 || armKeys.length > 3) {
-    throw new Error(`shuffleArmsForTask requires 2 or 3 arms, got ${armKeys?.length}`);
+  if (!Array.isArray(armKeys) || armKeys.length < 1 || armKeys.length > 3) {
+    throw new Error(`shuffleArmsForTask requires 1..3 arms, got ${armKeys?.length}`);
   }
   const arms = [...armKeys];
   for (let i = arms.length - 1; i > 0; i--) {
@@ -974,16 +1038,15 @@ export function shuffleArmsForTask(armKeys) {
     [arms[i], arms[j]] = [arms[j], arms[i]];
   }
   const mapping = {};
-  for (let i = 0; i < arms.length; i++) {
-    mapping[BLIND_LABELS[i]] = arms[i];
-  }
+  for (let i = 0; i < arms.length; i++) mapping[BLIND_LABELS[i]] = arms[i];
   return mapping;
 }
 
-export function buildBlindBundle(entries, { generatedAt, pilotNotice, armLabels }) {
+export function buildBlindBundle(entries, { generatedAt, pilotNotice, armLabels, packType = "strict_paired_ac" }) {
   const labels = armLabels || Object.keys(entries[0]?.candidates || { X: "", Y: "" });
   return {
-    bundle_version: "2.2.0",
+    bundle_version: "2.3.0",
+    pack_type: packType,
     generated_at: generatedAt,
     pilot_notice: pilotNotice,
     arm_count: labels.length,
@@ -1006,9 +1069,16 @@ export function buildBlindBundle(entries, { generatedAt, pilotNotice, armLabels 
   };
 }
 
-export function writeSeparatedArtifacts({ outDir, mode, summary, blindBundle, blindKey, telemetryMeta, rubricPath = RUBRIC_PATH }) {
-  const graderDir = join(outDir, "grader_pack");
-  const privateDir = join(outDir, "private_audit");
+export function writeSeparatedArtifacts({
+  graderDir,
+  privateDir,
+  mode,
+  summary,
+  blindBundle,
+  blindKey,
+  telemetryMeta,
+  rubricPath = RUBRIC_PATH,
+}) {
   mkdirSync(graderDir, { recursive: true });
   mkdirSync(privateDir, { recursive: true });
   chmodSync(privateDir, 0o700);
@@ -1019,6 +1089,8 @@ export function writeSeparatedArtifacts({ outDir, mode, summary, blindBundle, bl
 
   let bundlePath = null;
   let bundleSha256 = null;
+  let manifestPath = null;
+  let packManifestSha256 = null;
   let keyPath = null;
   let telemetryPath = null;
 
@@ -1027,14 +1099,30 @@ export function writeSeparatedArtifacts({ outDir, mode, summary, blindBundle, bl
     bundlePath = join(graderDir, "blind_bundle.json");
     writeFileSync(bundlePath, bundleText, "utf-8");
     bundleSha256 = sha256Hex(bundleText);
+
+    const manifestFiles = { "blind_bundle.json": bundleSha256 };
     if (existsSync(rubricPath)) {
-      copyFileSync(rubricPath, join(graderDir, "rubric.md"));
+      const dstRubric = join(graderDir, "rubric.md");
+      copyFileSync(rubricPath, dstRubric);
+      manifestFiles["rubric.md"] = sha256Hex(readFileSync(dstRubric));
     }
+
+    const manifestObj = {
+      manifest_version: "1.0.0",
+      generated_at: blindBundle.generated_at,
+      pack_type: blindBundle.pack_type,
+      files: manifestFiles,
+    };
+    const manifestText = JSON.stringify(manifestObj, null, 2) + "\n";
+    manifestPath = join(graderDir, "pack_manifest.json");
+    writeFileSync(manifestPath, manifestText, "utf-8");
+    packManifestSha256 = sha256Hex(manifestText);
 
     keyPath = join(privateDir, "blind_key.json");
     writeFileSync(
       keyPath,
-      JSON.stringify({ ...blindKey, blind_bundle_sha256: bundleSha256 }, null, 2) + "\n",
+      JSON.stringify({ ...blindKey, blind_bundle_sha256: bundleSha256, pack_manifest_sha256: packManifestSha256 }, null, 2) +
+        "\n",
       { encoding: "utf-8", mode: 0o600 },
     );
     chmodSync(keyPath, 0o600);
@@ -1042,13 +1130,27 @@ export function writeSeparatedArtifacts({ outDir, mode, summary, blindBundle, bl
     telemetryPath = join(privateDir, "telemetry_meta.json");
     writeFileSync(
       telemetryPath,
-      JSON.stringify({ ...telemetryMeta, blind_bundle_sha256: bundleSha256 }, null, 2) + "\n",
+      JSON.stringify(
+        { ...telemetryMeta, blind_bundle_sha256: bundleSha256, pack_manifest_sha256: packManifestSha256 },
+        null,
+        2,
+      ) + "\n",
       { encoding: "utf-8", mode: 0o600 },
     );
     chmodSync(telemetryPath, 0o600);
   }
 
-  return { graderDir, privateDir, summaryFile, bundlePath, bundleSha256, keyPath, telemetryPath };
+  return {
+    graderDir,
+    privateDir,
+    summaryFile,
+    bundlePath,
+    bundleSha256,
+    manifestPath,
+    packManifestSha256,
+    keyPath,
+    telemetryPath,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1103,7 +1205,7 @@ function summarizeArm(records, armKey) {
 }
 
 // ---------------------------------------------------------------------------
-// Two-Phase Pipeline (Testable with dependency injection for offline mock tests)
+// Two-Phase Pipeline (Unified Deadline From Start + Completely Isolated Arm B)
 // ---------------------------------------------------------------------------
 
 export async function runBenchmarkPipeline({
@@ -1111,6 +1213,8 @@ export async function runBenchmarkPipeline({
   tasks,
   mode = "dry-run",
   outDir,
+  graderDir = null,
+  privateDir = null,
   model = "deepseek/deepseek-v4-flash",
   allowPrivateOutbound = false,
   allowOvOutbound = false,
@@ -1125,15 +1229,33 @@ export async function runBenchmarkPipeline({
   armBRunner = null,
   formatCortexContextFn = null,
   countTokensFn = countTokensTiktoken,
+  deadlineMsOverride = null,
 }) {
   const guardrails = suite.outbound_guardrails || {};
+  const runStartedAtMs = Date.now();
+  const budgetState = {
+    runStartedAtMs,
+    deadlineMs:
+      deadlineMsOverride ??
+      (guardrails.total_run_timeout_ms ? runStartedAtMs + guardrails.total_run_timeout_ms : null),
+    totalTokens: 0,
+    totalCostMicroUsd: 0,
+    totalCostUsd: 0,
+  };
+
+  // Enforce unified global deadline IMMEDIATELY at process start (before Phase 1)
+  assertWithinDeadline(budgetState, "pipeline_start");
+
+  // Pre-verify offline tiktoken vocab BEFORE any work if default tokenizer is used
+  if (countTokensFn === countTokensTiktoken) {
+    verifyOfflineTiktokenVocab({ encoding: "o200k_base" });
+  }
+
   const armCCfg = suite.production_recall_config.arm_c_cortex_md;
   const embedMode = armCCfg.embed_mode || "local";
 
   assertRemoteEmbedAllowed({ embedMode, allowRemoteEmbed });
-  if (allowOvOutbound && !armBRunner) {
-    assertOvOutboundAllowed({ allowOvOutbound });
-  }
+  if (allowOvOutbound && !armBRunner) assertOvOutboundAllowed({ allowOvOutbound });
   if (mode === "live") {
     assertOutboundAllowed({
       url: `${llmBaseUrl.replace(/\/$/, "")}/chat/completions`,
@@ -1142,6 +1264,7 @@ export async function runBenchmarkPipeline({
       modelAllowlist: guardrails.llm_model_allowlist || null,
       allowPrivateOutbound,
       isPrivateContext: true,
+      budgetState,
       guardrails,
       allowInsecureLocalhostForTest,
     });
@@ -1159,6 +1282,7 @@ export async function runBenchmarkPipeline({
     // PHASE 1: 100% Pre-Flight across ALL tasks (1..N) BEFORE ANY LLM OUTBOUND
     // =========================================================================
     for (const task of tasks) {
+      assertWithinDeadline(budgetState, `phase1_store:${task.id}`);
       if (!storesByCutoff.has(task.as_of_ts)) {
         const store = await buildIsolatedCortexStore({
           repoDir,
@@ -1166,6 +1290,7 @@ export async function runBenchmarkPipeline({
           globalForbiddenKeywords: suite.global_forbidden_future_facts || [],
           embedMode,
           allowRemoteEmbed,
+          budgetState,
         });
         if (!store.passedStrictIsolation) {
           throw new Error(
@@ -1178,6 +1303,7 @@ export async function runBenchmarkPipeline({
 
     const preflightEntries = [];
     for (const task of tasks) {
+      assertWithinDeadline(budgetState, `phase1_recall:${task.id}`);
       const store = storesByCutoff.get(task.as_of_ts);
       const armA = {
         ok: true,
@@ -1200,6 +1326,7 @@ export async function runBenchmarkPipeline({
         formatCortexContext,
         countTokensFn,
         allowRemoteEmbed,
+        budgetState,
       });
 
       if (!armC.ok || armC.leak_hits.length > 0) {
@@ -1214,8 +1341,8 @@ export async function runBenchmarkPipeline({
           task,
           prodCfg: suite.production_recall_config.arm_b_openviking,
           countTokensFn,
+          budgetState,
         });
-        // Fail-closed for Arm B observation: NEVER silently substitute empty context on failure
         if (!armB.ok) {
           throw new Error(
             `PHASE1_PREFLIGHT_FAILED: Arm B observation retrieval failed on task=${task.id} (${armB.error}); refusing to run with empty context`,
@@ -1227,40 +1354,33 @@ export async function runBenchmarkPipeline({
     }
 
     // =========================================================================
-    // PHASE 2: LLM Execution (ONLY reached after 100% of Phase 1 passed)
+    // PHASE 2: LLM Execution — Strict A/C Pack (X/Y) ALWAYS separate from Arm B
     // =========================================================================
-    const runStartedAtMs = Date.now();
-    const budgetState = {
-      runStartedAtMs,
-      deadlineMs: guardrails.total_run_timeout_ms ? runStartedAtMs + guardrails.total_run_timeout_ms : null,
-      totalTokens: 0,
-      totalCostUsd: 0,
-    };
+    const acArmKeys = ["arm_a_no_memory", "arm_c_cortex_md"];
+    const acLabels = ["X", "Y"];
 
-    const activeArmKeys = runArmB
-      ? ["arm_a_no_memory", "arm_b_openviking", "arm_c_cortex_md"]
-      : ["arm_a_no_memory", "arm_c_cortex_md"];
-    const armLabels = BLIND_LABELS.slice(0, activeArmKeys.length);
+    const acRecords = [];
+    const acBlindEntries = [];
+    const acBlindKeys = [];
+    const acTelemetry = [];
 
-    const records = [];
-    const blindEntries = [];
-    const blindKeyEntries = [];
-    const telemetryEntries = [];
+    const bRecords = [];
+    const bBlindEntries = [];
+    const bBlindKeys = [];
+    const bTelemetry = [];
 
     for (const { task, armA, armB, armC } of preflightEntries) {
-      const armsMap = {
-        arm_a_no_memory: armA,
-        ...(armB ? { arm_b_openviking: armB } : {}),
-        arm_c_cortex_md: armC,
-      };
+      assertWithinDeadline(budgetState, `phase2_task:${task.id}`);
+      const acArmsMap = { arm_a_no_memory: armA, arm_c_cortex_md: armC };
 
       if (mode === "live") {
-        const llmResults = {};
-        for (const armName of activeArmKeys) {
-          llmResults[armName] = await runLiveLlmCall({
+        // Strict A/C paired calls
+        const acLlm = {};
+        for (const armName of acArmKeys) {
+          acLlm[armName] = await runLiveLlmCall({
             model,
             prompt: task.prompt,
-            injectedContext: armsMap[armName].formatted_context,
+            injectedContext: acArmsMap[armName].formatted_context,
             apiKey: llmApiKey,
             baseUrl: llmBaseUrl,
             allowPrivateOutbound,
@@ -1271,113 +1391,193 @@ export async function runBenchmarkPipeline({
             allowInsecureLocalhostForTest,
           });
         }
-        const perm = shuffleArmsForTask(activeArmKeys);
-        const candidates = {};
-        for (const lbl of armLabels) {
-          candidates[lbl] = llmResults[perm[lbl]].answer;
-        }
-        blindEntries.push({
+        const permAC = shuffleArmsForTask(acArmKeys);
+        acBlindEntries.push({
           task_id: task.id,
           category: task.category,
           memory_needed: task.memory_needed,
           prompt: task.prompt,
           rubric_anchors: task.rubric_anchors,
           forbidden_future_facts: task.forbidden_future_facts,
-          candidates,
+          candidates: { X: acLlm[permAC.X].answer, Y: acLlm[permAC.Y].answer },
         });
-        blindKeyEntries.push({ task_id: task.id, mapping: perm });
-        telemetryEntries.push({
+        acBlindKeys.push({ task_id: task.id, mapping: permAC });
+        acTelemetry.push({
           task_id: task.id,
           category: task.category,
           memory_needed: task.memory_needed,
           strict_paired_ac: true,
-          ov_comparison_group: runArmB ? "non_strict_ov_observation" : "disabled_offline",
           model,
           arms: Object.fromEntries(
-            activeArmKeys.map((k) => [
+            acArmKeys.map((k) => [
               k,
               {
-                recall_latency_ms: armsMap[k].latency_ms,
-                llm_wall_ms: llmResults[k].wall_ms,
-                end_to_end_ms: Math.round((armsMap[k].latency_ms + llmResults[k].wall_ms) * 100) / 100,
-                injected_tokens_o200k_proxy: armsMap[k].injected_tokens,
-                hits: armsMap[k].hits,
-                vector_degraded: Boolean(armsMap[k].vector_degraded),
-                api_input_tokens: llmResults[k].input_tokens,
-                api_output_tokens: llmResults[k].output_tokens,
-                api_total_tokens: llmResults[k].total_tokens,
-                cost_usd: llmResults[k].cost_usd,
-                tool_calls: llmResults[k].tool_calls,
+                recall_latency_ms: acArmsMap[k].latency_ms,
+                llm_wall_ms: acLlm[k].wall_ms,
+                end_to_end_ms: Math.round((acArmsMap[k].latency_ms + acLlm[k].wall_ms) * 100) / 100,
+                injected_tokens_o200k_proxy: acArmsMap[k].injected_tokens,
+                hits: acArmsMap[k].hits,
+                vector_degraded: Boolean(acArmsMap[k].vector_degraded),
+                api_input_tokens: acLlm[k].input_tokens,
+                api_output_tokens: acLlm[k].output_tokens,
+                api_total_tokens: acLlm[k].total_tokens,
+                cost_usd: acLlm[k].cost_usd,
+                tool_calls: acLlm[k].tool_calls,
               },
             ]),
           ),
         });
+
+        // Completely separate Arm B observation pack (NEVER mixed into A/C grader_pack)
+        if (armB) {
+          const bLlm = await runLiveLlmCall({
+            model,
+            prompt: task.prompt,
+            injectedContext: armB.formatted_context,
+            apiKey: llmApiKey,
+            baseUrl: llmBaseUrl,
+            allowPrivateOutbound,
+            guardrails,
+            budgetState,
+            fetchImpl,
+            countTokensFn,
+            allowInsecureLocalhostForTest,
+          });
+          bBlindEntries.push({
+            task_id: task.id,
+            category: task.category,
+            memory_needed: task.memory_needed,
+            prompt: task.prompt,
+            rubric_anchors: task.rubric_anchors,
+            forbidden_future_facts: task.forbidden_future_facts,
+            candidates: { X: bLlm.answer },
+          });
+          bBlindKeys.push({ task_id: task.id, mapping: { X: "arm_b_openviking" } });
+          bTelemetry.push({
+            task_id: task.id,
+            category: task.category,
+            memory_needed: task.memory_needed,
+            ov_comparison_group: "non_strict_ov_observation",
+            model,
+            arms: {
+              arm_b_openviking: {
+                recall_latency_ms: armB.latency_ms,
+                llm_wall_ms: bLlm.wall_ms,
+                end_to_end_ms: Math.round((armB.latency_ms + bLlm.wall_ms) * 100) / 100,
+                injected_tokens_o200k_proxy: armB.injected_tokens,
+                hits: armB.hits,
+                api_input_tokens: bLlm.input_tokens,
+                api_output_tokens: bLlm.output_tokens,
+                api_total_tokens: bLlm.total_tokens,
+                cost_usd: bLlm.cost_usd,
+                tool_calls: bLlm.tool_calls,
+              },
+            },
+          });
+        }
       }
 
-      const compactArms = {};
-      for (const [k, v] of Object.entries(armsMap)) {
+      const compactAC = {};
+      for (const [k, v] of Object.entries(acArmsMap)) {
         const copy = { ...v, context_preview: (v.formatted_context || "").slice(0, 220) };
         delete copy.formatted_context;
-        compactArms[k] = copy;
+        compactAC[k] = copy;
       }
-
-      records.push({
+      acRecords.push({
         id: task.id,
         category: task.category,
         memory_needed: task.memory_needed,
         as_of_ts: task.as_of_ts,
         fixed_domain: task.fixed_domain,
-        ov_peer_id: task.ov_peer_id,
         strict_paired_ac: true,
-        ov_comparison_group: runArmB ? "non_strict_ov_observation" : "disabled_offline",
-        arms: compactArms,
+        arms: compactAC,
       });
+
+      if (armB) {
+        const copyB = { ...armB, context_preview: (armB.formatted_context || "").slice(0, 220) };
+        delete copyB.formatted_context;
+        bRecords.push({
+          id: task.id,
+          category: task.category,
+          memory_needed: task.memory_needed,
+          as_of_ts: task.as_of_ts,
+          ov_peer_id: task.ov_peer_id,
+          ov_comparison_group: "non_strict_ov_observation",
+          arms: { arm_b_openviking: copyB },
+        });
+      }
     }
 
     const generatedAt = new Date().toISOString();
-    const summary = {
+    const acSummary = {
       generated_at: generatedAt,
       mode,
       offline_only: mode === "dry-run" && !allowOvOutbound && embedMode === "local",
-      active_arms: activeArmKeys,
-      arm_labels: armLabels,
+      pack_type: "strict_paired_ac",
+      active_arms: acArmKeys,
+      arm_labels: acLabels,
       tokenizer: suite.tokenizer,
       tokenizer_note: suite.tokenizer_note,
       pilot_notice: suite.pilot_notice,
-      task_count: records.length,
+      task_count: acRecords.length,
       comparison_stratification: {
-        strict_paired_ac_count: records.length,
+        strict_paired_ac_count: acRecords.length,
         strict_paired_ov_count: 0,
-        non_strict_ov_observation_count: runArmB ? records.length : 0,
+        arm_b_isolated_observation_enabled: Boolean(runArmB),
       },
-      time_travel_audits: Object.fromEntries(
-        [...storesByCutoff.entries()].map(([ts, st]) => [ts, st.audit]),
-      ),
+      time_travel_audits: Object.fromEntries([...storesByCutoff.entries()].map(([ts, st]) => [ts, st.audit])),
       arms: {
-        arm_a_no_memory: summarizeArm(records, "arm_a_no_memory"),
-        ...(runArmB ? { arm_b_openviking: summarizeArm(records, "arm_b_openviking") } : {}),
-        arm_c_cortex_md: summarizeArm(records, "arm_c_cortex_md"),
+        arm_a_no_memory: summarizeArm(acRecords, "arm_a_no_memory"),
+        arm_c_cortex_md: summarizeArm(acRecords, "arm_c_cortex_md"),
       },
-      tasks: records,
+      tasks: acRecords,
     };
 
-    const blindBundle =
-      mode === "live"
-        ? buildBlindBundle(blindEntries, { generatedAt, pilotNotice: suite.pilot_notice, armLabels })
-        : null;
-    const blindKey = mode === "live" ? { generated_at: generatedAt, arm_labels: armLabels, keys: blindKeyEntries } : null;
-    const telemetryMeta = mode === "live" ? { generated_at: generatedAt, model, tasks: telemetryEntries } : null;
+    const effectiveGraderDir = graderDir || join(outDir, "grader_pack");
+    const effectivePrivateDir = privateDir || join(outDir, "private_audit");
 
-    const files = writeSeparatedArtifacts({
-      outDir,
+    const acFiles = writeSeparatedArtifacts({
+      graderDir: effectiveGraderDir,
+      privateDir: effectivePrivateDir,
       mode,
-      summary,
-      blindBundle,
-      blindKey,
-      telemetryMeta,
+      summary: acSummary,
+      blindBundle:
+        mode === "live"
+          ? buildBlindBundle(acBlindEntries, { generatedAt, pilotNotice: suite.pilot_notice, armLabels: acLabels, packType: "strict_paired_ac" })
+          : null,
+      blindKey: mode === "live" ? { generated_at: generatedAt, pack_type: "strict_paired_ac", arm_labels: acLabels, keys: acBlindKeys } : null,
+      telemetryMeta: mode === "live" ? { generated_at: generatedAt, pack_type: "strict_paired_ac", model, tasks: acTelemetry } : null,
     });
 
-    return { summary, files, budgetState };
+    // Separate Arm B observation directory tree (never touches A/C grader_pack or private_audit)
+    let armBFiles = null;
+    if (runArmB) {
+      const bRoot = join(outDir, "arm_b_observation");
+      const bSummary = {
+        generated_at: generatedAt,
+        mode,
+        pack_type: "non_strict_ov_observation",
+        active_arms: ["arm_b_openviking"],
+        arm_labels: ["X"],
+        task_count: bRecords.length,
+        arms: { arm_b_openviking: summarizeArm(bRecords, "arm_b_openviking") },
+        tasks: bRecords,
+      };
+      armBFiles = writeSeparatedArtifacts({
+        graderDir: join(bRoot, "grader_pack"),
+        privateDir: join(bRoot, "private_audit"),
+        mode,
+        summary: bSummary,
+        blindBundle:
+          mode === "live"
+            ? buildBlindBundle(bBlindEntries, { generatedAt, pilotNotice: suite.pilot_notice, armLabels: ["X"], packType: "non_strict_ov_observation" })
+            : null,
+        blindKey: mode === "live" ? { generated_at: generatedAt, pack_type: "non_strict_ov_observation", arm_labels: ["X"], keys: bBlindKeys } : null,
+        telemetryMeta: mode === "live" ? { generated_at: generatedAt, pack_type: "non_strict_ov_observation", model, tasks: bTelemetry } : null,
+      });
+    }
+
+    return { summary: acSummary, files: acFiles, armBFiles, budgetState };
   } finally {
     if (!keepTemp) {
       for (const store of storesByCutoff.values()) {
@@ -1405,11 +1605,13 @@ async function main() {
     throw new Error("--live requires OPENROUTER_API_KEY or CORTEX_MD_LLM_KEY");
   }
 
-  const { summary, files } = await runBenchmarkPipeline({
+  const { summary, files, armBFiles } = await runBenchmarkPipeline({
     suite,
     tasks,
     mode: args.mode,
     outDir: args.outDir,
+    graderDir: args.graderDir,
+    privateDir: args.privateDir,
     model: args.model,
     allowPrivateOutbound: args.allowPrivateOutbound,
     allowOvOutbound: args.allowOvOutbound,
@@ -1427,9 +1629,9 @@ async function main() {
         active_arms: summary.active_arms,
         tokenizer: summary.tokenizer,
         private_summary_file: files.summaryFile,
+        arm_b_observation_dir: armBFiles ? dirname(armBFiles.graderDir) : null,
         comparison_stratification: summary.comparison_stratification,
         arm_c: summary.arms.arm_c_cortex_md,
-        arm_b: summary.arms.arm_b_openviking || null,
       },
       null,
       2,
