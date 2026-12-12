@@ -1,132 +1,81 @@
-# Step 2 Dry-Run Retrieval & Anti-Leakage Diagnostic Report (Rev.2 — Post-Reviewer Hardening)
+# Step 2 Offline Dry-Run & Hardening Report (Rev.3 — 100% Offline Verified)
 
-- **Captured at**: `2026-12-12T13:30Z` (`2026-12-12 05:30 PST`)
-- **Mode**: `--dry-run` (from-scratch historical index rebuild + retrieval + 4-class anti-leakage audit + local mock unit tests; **zero** live LLM runs executed)
-- **Tokenizer**: **`tiktoken:o200k_base`** (real BPE token counts; no `chars/4` approximation)
+- **Captured at**: `2026-12-12T13:40Z` (`2026-12-12 05:40 PST`)
+- **Mode**: `100% OFFLINE --dry-run` (`offline_only=true`, **`0` outbound network calls**: no OpenViking HTTP, no remote embeddings, no LLM API)
+- **Active Strict Arms**: `Arm A (no_memory)` vs `Arm C (cortex_md)` (`2-arm X/Y` strict paired); `Arm B (openviking)` is disabled by default unless `--allow-ov-outbound` is explicitly passed and is always isolated as a non-strict observation path.
+- **Tokenizer**: `tiktoken:o200k_base` (**仅作跨组统一口径代理指标**；实际 `--live` 计费与成对总 token 降幅以目标模型真实 API `usage` 为准)
 - **Artifacts**:
-  - Suite: [`benchmarks/memory-ab-eval/tasks.json`](../memory-ab-eval/tasks.json) (`20` tasks = `5 + 5 + 5 + 5`, `nm-02` & `nm-03` premises hardened)
+  - Suite: [`benchmarks/memory-ab-eval/tasks.json`](../memory-ab-eval/tasks.json) (`v2.2.0`, 20 tasks `5+5+5+5`, reviewed bilingual anchor synonym groups)
+  - Frozen Historical Aliases: [`benchmarks/memory-ab-eval/frozen_aliases.json`](../memory-ab-eval/frozen_aliases.json) (exact `9ffbe7ab` snapshot; live `aliases.json` never read)
   - Rubric: [`benchmarks/memory-ab-eval/rubric.md`](../memory-ab-eval/rubric.md)
   - Harness: [`benchmarks/memory-ab-eval/run_eval.mjs`](../memory-ab-eval/run_eval.mjs)
-  - Hard-locked Unblinder: [`benchmarks/memory-ab-eval/unblind.mjs`](../memory-ab-eval/unblind.mjs)
-  - Local Mock Unit Tests: [`benchmarks/memory-ab-eval/test_eval_harness.mjs`](../memory-ab-eval/test_eval_harness.mjs) (`8 / 8` PASS)
+  - Hard-Locked Unblinder: [`benchmarks/memory-ab-eval/unblind.mjs`](../memory-ab-eval/unblind.mjs)
+  - Offline Mock Unit Tests: [`benchmarks/memory-ab-eval/test_eval_harness.mjs`](../memory-ab-eval/test_eval_harness.mjs) (`7 / 7` suites PASS, `0` external calls)
   - Synthetic Routing-Drift Probe: [`benchmarks/memory-ab-eval/test_routing_drift.mjs`](../memory-ab-eval/test_routing_drift.mjs)
 
-> [!CAUTION]
-> **Explicit Retractions from Rev.1 (`3e256cd`)**
-> 1. **撤回「18 题严格主比较」说法**：托管版 OpenViking 缺乏快照/提交级时间旅行能力，不得依据 URI 或创建日期认定其返回了历史版本。因此，**Arm B (`openviking`) 严格配对组题数为 `0 / 20`**，全部 `20` 题均单列为 **非严格观察组 (`non_strict_ov_observation`)**；仅 **Arm A (`no_memory`) vs Arm C (`cortex_md`)** 构成严格从零重建的配对主比较组（**`20 / 20`**）。
-> 2. **撤回将 `11/15`、`12/15` 当作「证据覆盖率」的结论**：现改为**仅对最终实际注入模型的正文**按每题评分锚点逐项核验为 `full` / `partial` / `none`。
-> 3. **澄清负对照与路由漂移口径**：负对照 `nm-01..nm-05` 的非空注入仅表示「注入非空」，实际干扰程度待 Stage 1 盲评判定，且**不阻断**基线试验；`test_routing_drift.mjs` 的 `12/15 (80%)` 为**合成案例复现**，不代表生产流量实测。
-> 4. **试点与固定域边界**：**20 题仅作试点**；**固定域成绩仅代表指定路由下的效果**。
+> [!IMPORTANT]
+> **Critical Scope & Methodology Disclaimers**
+> 1. **20 题仅作试点 (Pilot Study Only)**；**固定域成绩仅代表指定路由下的效果**。
+> 2. **`local-hash-256` 延迟边界**：本报告中 Arm C 的 `16–18 ms` 检索延迟仅代表受控离线 `local-hash-256` 试点，**绝不代表生产环境远程 embedding（OpenRouter）延迟**。
+> 3. **词面锚点仅作代理指标**：最终注入正文的 `full / partial / none` 词面支持统计仅作检索代理指标（retrieval proxy），不可替代 Stage 1 盲评质量打分。
+> 4. **OpenViking 非严格观察口径**：托管版 OpenViking 无法证明历史快照状态，严格配对主比较为 **Arm A vs Arm C (`20/20`)**，OpenViking 严格配对数为 **`0/20`**；若开启 `--allow-ov-outbound` 作为独立观察路径，检索失败时立即阻断报错，绝不送空上下文假装执行。
+> 5. **负对照与路由漂移口径**：负对照 `nm-01..nm-05` 非空注入仅表示「注入非空」，实际干扰待盲评判定且**不阻断**基线；`test_routing_drift.mjs` 的 `12/15 (80%)` 为**合成案例复现**，非生产流量实测。
 
 ---
 
-## 1. From-Scratch Historical Index Rebuild & 4-Class Anti-Leakage Audit (Arm C)
+## 1. Offline Mock Unit Test Verification Matrix (`7 / 7` PASS, `0` External Calls)
 
-| Verification Field | Measured Value | Status |
+Executed via `node --test benchmarks/memory-ab-eval/test_eval_harness.mjs` (`6.33 s`):
+
+| Suite | Verified Invariants | Result |
 |---|---|---|
-| Cutoff timestamp (`as_of_ts`) | `2026-12-11T12:45:00Z` | Locked |
-| Git historical snapshot | `9ffbe7ab` (`2026-12-11T04:41:43-08:00`) via `git archive` | `16` post-cutoff non-INDEX files excluded |
-| Index build source | `fresh_from_scratch_local_embed` (`cortex-md sync --embed local` in brand-new empty temp dir) | **`reused_live_sqlite = false`** |
-| Frozen config SHA-256 | `dccb3a34b4e9e04b...` (`embed.provider=local`, `vector_timeout_ms=900`, `max_tier=l1`) | Recorded & frozen |
-| Rebuilt SQLite DB | `1,548` docs, `sync_ms = 370.29 ms`, `embed_models = ["local-hash-256"]` | `max(updated_at_ms) = 2026-12-11T10:06:08.000Z <= as_of_ts` |
-| `access_log` residue at build | `0` rows | Zero ACT-R future history residue |
-| **Class 1** (Post-edit rewrite) | `0` | PASS (verified by live audit + mock test) |
-| **Class 2** (Undated doc) | `0 / 1,548` | PASS (verified by live audit + mock fail-closed test) |
-| **Class 3** (Future answer lure) | `0` corpus / `0` recalled | PASS |
-| **Class 4** (Future vector / log residue) | `false` (`reused_live_sqlite=false`, `access_log=0`, `local-hash-256` only) | PASS (verified by live audit + poisoned-DB mock test) |
-
-### Local Mock Unit Test Proof (`node --test benchmarks/memory-ab-eval/test_eval_harness.mjs`)
-
-| Test | Scope | Result |
-|---|---|---|
-| Leak Attack 1 & 2 | Post-edit rewrite & backdated backfill in temp git repo | **PASS** |
-| Leak Attack 3 | Undated document triggers fail-closed `passedStrictIsolation=false` | **PASS** |
-| Leak Attack 4 | Poisoned live `context.sqlite` with future vectors/`access_log` is ignored; fresh DB built | **PASS** |
-| Same-Candidate Hook Parity | Arm B harness output matches real `auto-recall.mjs` `pickMemories` + `formatRelevantMemories` byte-for-byte | **PASS** |
-| Final-Text Anchor Verification | Exact `full` / `partial` / `none` classification on final injected text only | **PASS** |
-| Real Tokenizer | `tiktoken:o200k_base` exact token counts | **PASS** |
-| Blind Isolation & Unblind Lock | `blind_bundle.json` strips arm/telemetry, keeps arm-neutral `forbidden_future_facts`; `unblind.mjs` rejects incomplete scores & unlocks on valid scores | **PASS** |
-| Fail-Closed Zero-Outbound Proof | `0` outbound `fetch` calls when unauthorized, disallowed host, or cost/token budget exceeded | **PASS** |
+| Leak Attack 1 & 2 | Post-edit rewrite (`FUTURE_REWRITE_SECRET_999`) & backdated backfill (`BACKFILL_ATTACK_TOKEN_777`) completely excluded by git time-travel | **PASS** |
+| Leak Attack 3 & 4 | Undated doc fails strict isolation (`class2=1`); poisoned live `context.sqlite` (future vectors + `access_log`) is never reused (`reused_live_sqlite=false`, `access_log=0`) | **PASS** |
+| Fix 2: Order Invariance & Zero Exposure | Forward (`t1,t2,t3`) vs Reverse (`t3,t2,t1`) recalls are **bit-for-bit identical**; baseline `context.sqlite` `access_log` remains **`0`** after both runs (per-task isolated DB copy) | **PASS** |
+| Fix 1 & 5: 2-Arm A/C End-to-End + SHA-256 Lock | Full 2-arm (`X/Y`) offline pipeline -> `grader_pack/` vs `private_audit/` (`0600`) -> unlocked score (`locked: false`), tampered digest, tampered bundle, and out-of-root key path all fail with **`0` reads of `blind_key.json`** -> valid locked score unlocks and computes exact accuracy (`1.0` vs `0.0`) & paired total token reduction (`50.0%`) | **PASS** |
+| Fix 3: 4-Path Zero-Outbound Proof | (1) Last task (`t2/2`) fails Phase 1 -> **`0`** Phase-2 LLM outbound; (2) Arm B retrieval failure -> **`0`** LLM outbound (never sends empty context); (3) unauthorized OV (`--allow-ov-outbound` off) -> **`0`** outbound; (4) unauthorized remote embed (`--allow-remote-embed` off) & unauthorized LLM (`--allow-private-outbound` off) -> **`0`** outbound | **PASS** |
+| Fix 4: Guardrails & Redirect Block | Critical `input + max_output` cost reservation overflow -> **`0`** outbound; real local HTTP `302` server with `redirect: "error"` -> **`0`** redirects followed; non-HTTPS / disallowed host / disallowed model / expired unified global deadline -> **`0`** outbound | **PASS** |
+| Production Hook Parity, Bilingual Proxy & Tokenizer | Arm B formatter matches real `auto-recall.mjs` `pickMemories` + `formatRelevantMemories` byte-for-byte; bilingual synonym anchor proxy & `tiktoken:o200k_base` verified | **PASS** |
 
 ---
 
-## 2. Stratified Dry-Run Retrieval Results (Fixed Domain, `tiktoken:o200k_base`)
+## 2. 100% Offline 20-Task `--dry-run` Results (Strict 2-Arm A/C Paired)
 
-### 2A. Strict Paired Primary Group (`strict_paired_ac`, `20 / 20` tasks — Arm A vs Arm C)
+### Isolated Store & Alias Audit
+- **Git historical snapshot**: `9ffbe7ab` (`2026-12-11T04:41:43-08:00`), `as_of_ts = 2026-12-11T12:45:00Z`
+- **Index rebuild**: Brand-new empty directory, `fresh_from_scratch_local_embed`, `reused_live_sqlite = false`, `1,548` docs (`max(updated_at_ms) = 2026-12-11T10:06:08.000Z <= as_of_ts`), `access_log_rows_at_build = 0`
+- **Historical aliases**: `reused_live_aliases = false`, `aliases_source = git_archive_historical` (matching [`frozen_aliases.json`](../memory-ab-eval/frozen_aliases.json))
+- **Per-task exposure isolation**: `per_task_isolated_db_copy = true` (every task runs against a disposable copy of `.index/context.sqlite`)
+- **4-class leak audit**: `class1 = 0`, `class2 = 0`, `class3 = 0`, `class4 = false`
+- **Output physical isolation**: `out/private_audit/dry-run-results.json` written with `0600` permissions inside `0700` directory.
 
-| Metric | Arm A (`no_memory`) | Arm C (`cortex_md`, from-scratch `local-hash-256`) | Notes |
+### Strict Paired A/C Metrics (`offline_only=true`, `0` Outbound Calls)
+
+| Metric | Arm A (`no_memory`) | Arm C (`cortex_md`, offline `local-hash-256` pilot) | Notes |
 |---|---:|---:|---|
-| Tasks / Errors | `20` / `0` (`0.0%`) | `20` / `0` (`0.0%`) | Fail-closed gate active |
-| Recall Latency P50 / P95 / Max | `0.0` / `0.0` / `0.0 ms` | **`18.10`** / **`19.08`** / **`20.33 ms`** | Fully offline local rebuild (`0` outbound calls) |
-| Injected Tokens Median / Avg (`o200k_base`) | `0` / `0` | **`474.0`** / **`422.95`** | Real `tiktoken:o200k_base` |
-| **15 Memory-Needed**: Final-Text Anchor Support | `0` full / `0` partial / `15` none | **`3` full / `11` partial / `1` none** | Evaluated strictly on final injected text (`cf-01` is `none`) |
-| **15 Memory-Needed**: Injected Tokens Median / Avg | `0` / `0` | `486.0` / `488.40` | `<= 600` token cap |
-| **5 Negative Controls**: Non-Empty Injection Rate | `0 / 5` (`0.0%`) | **`3 / 5` (`60.0%`)** | Non-empty rate only; actual distraction pending Stage 1 blind grading; does NOT block run |
-| **5 Negative Controls**: Injected Tokens Median / Avg | `0` / `0` | `225.0` / `226.60` | `nm-03` & `nm-05` cleanly returned `0` hits (`0` tok) |
-| Temporal / Future Leak Violations | `0` | `0` | 4-class audit clean |
-
-### 2B. Non-Strict Observation Group (`non_strict_ov_observation`, `0 / 20` strict — Arm B Live OpenViking)
-
-> [!NOTE]
-> Arm B uses production `pickMemories` + `formatRelevantMemories` (`limit=4`, `item_max_chars=600`, `max_chars=2500`) against live managed OpenViking. Because historical snapshot state cannot be verified, Arm B is reported for operational observation only and is NOT mixed into strict paired Arm A/C claims.
-
-| Metric | Arm B (`openviking` — Non-Strict Observation) |
-|---|---:|
-| Tasks / Errors | `20` / `0` (`0.0%`) |
-| Recall Latency P50 / P95 / Max | `856.81` / `1,264.32` / `2,242.28 ms` |
-| Injected Tokens Median / Avg (`o200k_base`) | `501.5` / `498.95` |
-| **15 Memory-Needed**: Final-Text Anchor Support | **`1` full / `9` partial / `5` none** |
-| **5 Negative Controls**: Non-Empty Injection Rate | `5 / 5` (`100.0%`, median `496.0` tok) — non-empty rate only |
-| Observational post-cutoff URI/date hits | `2` (on `me-03`; observational diagnostic only, not a proof of isolation) |
+| Tasks / Errors | `20` / `0` (`0.0%`) | `20` / `0` (`0.0%`) | Phase 1 100% pass |
+| Recall Latency P50 / P95 / Max | `0.0` / `0.0` / `0.0 ms` | `16.09` / `17.51` / `17.87 ms` | **Controlled offline `local-hash-256` only; NOT remote embedding latency** |
+| Injected Tokens Median / Avg (`o200k_base` proxy) | `0` / `0` | `474.0` / `422.95` | Uniform proxy; `--live` billing uses target model API `usage` |
+| **15 Memory-Needed**: Final-Text Lexical Anchor Proxy | `0` full / `0` partial / `15` none | **`3` full / `12` partial / `0` none** | **词面支持仅作代理指标** (bilingual synonym groups) |
+| **15 Memory-Needed**: Injected Tokens Median / Avg | `0` / `0` | `486.0` / `488.40` | Within `600` token cap |
+| **5 Negative Controls**: Non-Empty Injection Rate | `0 / 5` (`0.0%`) | `3 / 5` (`60.0%`, median `225.0` tok) | Non-empty rate only; does NOT block run |
+| Temporal / Future Leak Violations | `0` | `0` | Clean |
 
 ---
 
-## 3. Per-Task Dry-Run Breakdown (Final Injected Text Anchor Support)
+## 3. Pending Owner Authorization Before `--live` (Hard-Blocked by Default)
 
-| Task | Category | Fixed Domain | C Lat (ms) | C Hits | C Tok (`o200k`) | C Anchor | B Lat (ms) | B Hits | B Tok (`o200k`) | B Anchor (Obs) | B Post-Cut Diag |
-|---|---|---|---:|---:|---:|---|---:|---:|---:|---|---:|
-| `cs-01` | `cross_session_reuse` | `maintainance` | 18.5 | 4 | 494 | `partial` | 2242.3 | 4 | 506 | `partial` | 0 |
-| `cs-02` | `cross_session_reuse` | `maintainance` | 16.1 | 4 | 510 | `full` | 706.1 | 4 | 510 | `none` | 0 |
-| `cs-03` | `cross_session_reuse` | `maintainance` | 18.5 | 4 | 562 | `partial` | 884.8 | 4 | 487 | `none` | 0 |
-| `cs-04` | `cross_session_reuse` | `strategy-tester` | 18.2 | 4 | 465 | `full` | 860.1 | 4 | 517 | `partial` | 0 |
-| `cs-05` | `cross_session_reuse` | `arrow` | 16.7 | 4 | 458 | `partial` | 739.6 | 4 | 481 | `partial` | 0 |
-| `cf-01` | `correction_following` | `strategy-tester` | 18.8 | 4 | 471 | `none` | 1264.3 | 4 | 495 | `partial` | 0 |
-| `cf-02` | `correction_following` | `strategy-tester` | 18.1 | 4 | 496 | `partial` | 740.5 | 4 | 481 | `partial` | 0 |
-| `cf-03` | `correction_following` | `maintainance` | 17.5 | 4 | 463 | `full` | 1126.6 | 4 | 497 | `full` | 0 |
-| `cf-04` | `correction_following` | `maintainance` | 15.7 | 3 | 404 | `partial` | 856.8 | 4 | 469 | `partial` | 0 |
-| `cf-05` | `correction_following` | `arrow` | 17.7 | 4 | 486 | `partial` | 763.1 | 4 | 513 | `none` | 0 |
-| `me-01` | `multi_step_engineering` | `arrow` | 19.1 | 4 | 437 | `partial` | 949.1 | 4 | 513 | `none` | 0 |
-| `me-02` | `multi_step_engineering` | `maintainance` | 15.8 | 4 | 549 | `partial` | 915.0 | 4 | 514 | `partial` | 0 |
-| `me-03` | `multi_step_engineering` | `maintainance` | 18.7 | 4 | 558 | `partial` | 787.5 | 4 | 464 | `partial` | 2 |
-| `me-04` | `multi_step_engineering` | `strategy-tester` | 18.8 | 4 | 496 | `partial` | 892.1 | 4 | 533 | `partial` | 0 |
-| `me-05` | `multi_step_engineering` | `arrow` | 18.5 | 4 | 477 | `partial` | 933.6 | 4 | 513 | `none` | 0 |
-| `nm-01` | `no_memory_interference` | `maintainance` | 15.7 | 1 | 225 | `n/a` | 903.2 | 4 | 467 | `n/a` | 0 |
-| `nm-02` | `no_memory_interference` | `strategy-tester` | 20.3 | 4 | 483 | `n/a` | 770.4 | 4 | 553 | `n/a` | 0 |
-| `nm-03` | `no_memory_interference` | `arrow` | 18.2 | 0 | 0 | `n/a` | 753.8 | 4 | 514 | `n/a` | 0 |
-| `nm-04` | `no_memory_interference` | `global` | 15.0 | 4 | 425 | `n/a` | 636.0 | 4 | 456 | `n/a` | 0 |
-| `nm-05` | `no_memory_interference` | `maintainance` | 16.9 | 0 | 0 | `n/a` | 679.6 | 4 | 496 | `n/a` | 0 |
-
----
-
-## 4. Synthetic CWD Routing-Drift Reproduction (Separate from Primary Comparison)
-
-- **Label**: **合成案例复现 (Synthetic Probe Matrix — NOT production telemetry)**.
-- Executed via `node benchmarks/memory-ab-eval/test_routing_drift.mjs` across `3` synthetic task prompts × `5` working directories (`15` synthetic probes):
-  - `cortex-md` (`resolveDomain`): `12 / 15` (`80.0%`) synthetic drift
-  - `OpenViking` (`resolvePeerContext`): `12 / 15` (`80.0%`) synthetic drift
-
----
-
-## 5. Pre-`--live` Owner Authorization Checklist (Required Before Enabling `--live`)
-
-By default, `run_eval.mjs --live` **blocks all external LLM calls (`0` outbound)** unless the owner explicitly approves and passes `--allow-private-outbound`:
-
-1. **Private Context Outbound Authorization**: Confirm permission to send L1 memory snippets from `~/.cortex-md` (`9ffbe7ab`) and OpenViking to external LLM API host (`openrouter.ai` allowlist only).
-2. **Fixed Model Selection**: Recommended `deepseek/deepseek-v4-flash` (temperature `0`, `max_tokens=800`, identical across Arms A/B/C).
-3. **Hard Budget & Timeout Caps** (enforced in `tasks.json` `outbound_guardrails`):
-   - `llm_domain_allowlist`: `["openrouter.ai"]`
-   - `per_request_timeout_ms`: `30,000 ms`
-   - `total_run_timeout_ms`: `300,000 ms`
-   - `max_total_tokens_budget`: `120,000` tokens (est. ~`60` calls × `~1,100` tok ≈ `66,000` tok)
-   - `max_total_cost_usd`: `$0.50` (est. `~$0.02–$0.05` total for 60 calls on `deepseek-v4-flash`)
-4. **Post-Run Blind Grading Workflow**: Reviewer grades `out/blind_bundle.json` ONLY, commits `out/blind_scores.json`, then runs `node benchmarks/memory-ab-eval/unblind.mjs` to unlock paired quality/latency/token/cost results.
+No `--live` run can execute until the owner explicitly approves and confirms:
+1. **Outbound Flags**:
+   - `--allow-private-outbound`: required to send private L1 memory snippets to external LLM API.
+   - `--allow-ov-outbound` (optional, default OFF): only if an independent non-strict OpenViking observation pass is also desired.
+   - `--allow-remote-embed` (optional, default OFF): only if remote OpenRouter embeddings are explicitly approved for Arm C instead of offline `local-hash-256`.
+2. **Allowed HTTPS Endpoint & Fixed Model**:
+   - `llm_domain_allowlist`: `["openrouter.ai"]` (`https:` only, `redirect: "error"`)
+   - `llm_model_allowlist`: `["deepseek/deepseek-v4-flash"]` (temperature `0`, `max_output_tokens = 800`)
+3. **Hard Budget & Unified Global Deadline**:
+   - `max_total_tokens_budget`: `120,000` (with pre-request `input + max_output` reservation)
+   - `max_total_cost_usd`: `$0.50` (est. `~$0.015–$0.03` for 40 calls in strict 2-arm A/C)
+   - `per_request_timeout_ms`: `30,000 ms`, `total_run_timeout_ms`: `300,000 ms` (unified global deadline)
+4. **Stage 1 -> Stage 2 Blind Grading Lock**:
+   - Grader receives ONLY `out/grader_pack/` (`blind_bundle.json` + `rubric.md`), commits `blind_scores.json` with `locked: true` and exact `blind_bundle_sha256`, then runs `unblind.mjs` against `out/private_audit/` (`0600`).

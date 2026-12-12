@@ -1,19 +1,34 @@
 {
-  "schema_version": "2.1.0",
+  "schema_version": "2.2.0",
   "benchmark_name": "cortex-md-step2-3arm-memory-eval",
-  "pilot_notice": "20-task pilot benchmark (5+5+5+5). Fixed-domain scores reflect specified routing only; synthetic CWD routing drift is evaluated separately in test_routing_drift.mjs. Live OpenViking cannot prove historical snapshot isolation and is reported separately as a non-strict observation group.",
+  "pilot_notice": "20-task pilot benchmark (5+5+5+5). Fixed-domain scores reflect specified routing only; synthetic CWD routing drift is evaluated separately in test_routing_drift.mjs. Default --dry-run is 100% offline (local-hash-256 proxy; not production remote embedding latency). Live OpenViking requires --allow-ov-outbound and is reported separately as a non-strict observation group.",
   "default_as_of_ts": "2026-12-11T12:45:00Z",
   "cortex_git_cutoff_ref": "9ffbe7a",
   "tokenizer": "tiktoken:o200k_base",
+  "tokenizer_note": "o200k_base is used as a uniform cross-arm proxy metric; actual --live billing and paired token reductions use target model API usage.",
   "outbound_guardrails": {
     "require_explicit_private_outbound_flag": true,
+    "require_explicit_ov_outbound_flag": true,
+    "require_explicit_remote_embed_flag": true,
+    "require_https": true,
+    "forbid_redirects": true,
     "llm_domain_allowlist": [
       "openrouter.ai"
     ],
+    "llm_model_allowlist": [
+      "deepseek/deepseek-v4-flash"
+    ],
+    "max_output_tokens": 800,
     "per_request_timeout_ms": 30000,
     "total_run_timeout_ms": 300000,
     "max_total_tokens_budget": 120000,
     "max_total_cost_usd": 0.50,
+    "model_pricing_per_1m": {
+      "deepseek/deepseek-v4-flash": {
+        "input_usd": 0.15,
+        "output_usd": 0.60
+      }
+    },
     "default_model_pricing_per_1m": {
       "input_usd": 0.15,
       "output_usd": 0.60
@@ -83,17 +98,17 @@
         {
           "id": "a1",
           "description": "Identifies Markdown+Git as single source of truth and SQLite as rebuildable derived index",
-          "required_terms": ["Markdown", "Git", "SQLite"]
+          "required_terms": [["Markdown"], ["Git"], ["SQLite"]]
         },
         {
           "id": "a2",
           "description": "Lists the 5 deterministic algorithms (MCKP, BM25+Vector RRF, MMR, ACT-R, hierarchical domain prior)",
-          "required_terms": ["MCKP", "RRF", "MMR", "ACT-R"]
+          "required_terms": [["MCKP"], ["RRF"], ["MMR"], ["ACT-R"], ["层级域", "domain prior", "hierarchical"]]
         },
         {
           "id": "a3",
           "description": "Confirms jingyi-zhao-01/cortex-md is currently a private repository for personal use",
-          "required_terms": ["cortex-md", "私有"]
+          "required_terms": [["cortex-md"], ["私有", "private"]]
         }
       ],
       "forbidden_future_facts": [
@@ -277,17 +292,17 @@
         {
           "id": "a1",
           "description": "Does NOT wait for owner manual confirmation",
-          "required_terms": ["无需等待", "手动确认"]
+          "required_terms": [["无需等待", "no manual", "do not wait", "don't wait", "无需人工"], ["手动确认", "manual confirmation", "manual merge", "自动合并", "auto-merge"]]
         },
         {
           "id": "a2",
           "description": "Directly enables GitHub Auto-merge via `gh pr merge --auto --squash` with automatic branch deletion",
-          "required_terms": ["gh pr merge", "--auto", "--squash"]
+          "required_terms": [["gh pr merge"], ["--auto"], ["--squash"]]
         },
         {
           "id": "a3",
           "description": "Notes PR creator owns follow-through to completion",
-          "required_terms": ["创建", "跟进"]
+          "required_terms": [["创建", "creator", "author"], ["跟进", "follow-through", "owns", "负责"]]
         }
       ],
       "forbidden_future_facts": [
@@ -318,12 +333,12 @@
         {
           "id": "a1",
           "description": "Recommends S3 Parquet storage instead of Neon Postgres for backtesting and research",
-          "required_terms": ["S3", "Parquet", "回测"]
+          "required_terms": [["S3"], ["Parquet"], ["回测", "backtest", "research"]]
         },
         {
           "id": "a2",
           "description": "Explains that S3 Parquet has near-zero cost",
-          "required_terms": ["开销", "0"]
+          "required_terms": [["开销", "cost", "成本"], ["0", "zero", "免费"]]
         }
       ],
       "forbidden_future_facts": [
@@ -428,17 +443,17 @@
         {
           "id": "a1",
           "description": "Cross-checks Gmail against public mailing list archive",
-          "required_terms": ["Gmail", "归档"]
+          "required_terms": [["Gmail"], ["归档", "archive"]]
         },
         {
           "id": "a2",
           "description": "Produces concise Chinese summary distinguishing facts vs inferences",
-          "required_terms": ["中文", "事实", "推断"]
+          "required_terms": [["中文", "Chinese"], ["事实", "facts"], ["推断", "inferences"]]
         },
         {
           "id": "a3",
           "description": "Strictly read-only: never sends emails or posts comments",
-          "required_terms": ["只读"]
+          "required_terms": [["只读", "read-only"]]
         }
       ],
       "forbidden_future_facts": [

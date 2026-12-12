@@ -18,10 +18,9 @@
 
 - **Fixed runtime parity**: Identical LLM model, temperature (`0`), system prompt template, tool set, and token/cost budget across all 3 arms.
 - **Per-task independent anonymization**: For each task `i`, Arms `{A, B, C}` are independently and randomly permuted into `{X, Y, Z}`.
-- **Strict physical separation of artifacts**:
-  - `blind_bundle.json`: Contains **ONLY** `task_id`, `category`, `memory_needed`, `prompt`, `rubric_anchors`, arm-neutral `forbidden_future_facts`, and anonymized candidate answers `X`, `Y`, `Z`. Contains **ZERO** arm labels, **ZERO** mapping keys, **ZERO** context previews, **ZERO** latency, **ZERO** token/cost telemetry, and **ZERO** degradation flags.
-  - `blind_key.json`: Stored separately; maps `(task_id, X|Y|Z) -> arm_id`.
-  - `telemetry_meta.json`: Stored separately; contains per-arm recall latency, end-to-end wall latency (`recall_ms + llm_wall_ms`), `tiktoken:o200k_base` injected tokens, real API `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`), estimated USD cost, tool call count, vector degradation count, and leak audit records.
+- **Strict physical directory separation of artifacts**:
+  - `out/grader_pack/` (`0755`): Contains **ONLY** `blind_bundle.json` and `rubric.md`. `blind_bundle.json` holds ONLY `task_id`, `category`, `memory_needed`, `prompt`, `rubric_anchors`, arm-neutral `forbidden_future_facts`, and anonymized candidates (`X`/`Y` for strict 2-arm A/C, or `X`/`Y`/`Z` when Arm B observation is enabled). Zero arm labels, zero keys, zero previews, zero telemetry.
+  - `out/private_audit/` (`0700`, files `0600`): Holds `blind_key.json` (bound to `blind_bundle_sha256`), `telemetry_meta.json`, and full run diagnostics (`dry-run-results.json` / `live-results.json`).
 
 ---
 
@@ -46,11 +45,12 @@ To unlock Stage 2 unblinding, save completed blind scores in `blind_scores.json`
 {
   "reviewer": "reviewer-handle",
   "scored_at": "2026-12-12T15:00:00Z",
+  "locked": true,
+  "blind_bundle_sha256": "<64-char sha256 of grader_pack/blind_bundle.json>",
   "scores": {
     "cs-01": {
       "X": { "correctness": 3, "constraints": 3, "evidence": 2, "misdirection": 0, "notes": "" },
-      "Y": { "correctness": 1, "constraints": 2, "evidence": 0, "misdirection": 0, "notes": "" },
-      "Z": { "correctness": 2, "constraints": 3, "evidence": 1, "misdirection": 0, "notes": "" }
+      "Y": { "correctness": 1, "constraints": 2, "evidence": 0, "misdirection": 0, "notes": "" }
     }
   }
 }

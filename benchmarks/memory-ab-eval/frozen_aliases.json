@@ -1,0 +1,55 @@
+{
+  "_meta": {
+    "source": "~/.cortex-md git commit 9ffbe7ab (2026-12-11T04:41:43-08:00)",
+    "frozen_as_of_ts": "2026-12-11T12:45:00Z",
+    "note": "Static historical domain aliases snapshot; harness never reads mutable live ~/.cortex-md/aliases.json."
+  },
+  "aliases": {
+    "strategy-tester": {
+      "repos": [
+        "strategy-tester"
+      ],
+      "groups": [
+        "task-force-trade",
+        "task-force-project-stellaris",
+        "option-trading",
+        "project-stellaris"
+      ],
+      "bots": [
+        "marduk",
+        "vohle",
+        "[manager]-ops",
+        "taiqqun",
+        "[manager]-data",
+        "[manager]-strategy",
+        "[manager]-maintainance",
+        "[expert]-trade"
+      ],
+      "cwdPrefixes": []
+    },
+    "arrow": {
+      "repos": [
+        "arrow"
+      ],
+      "groups": [],
+      "bots": [
+        "apache arrow",
+        "apache-arrow",
+        "apache-arrow-bot"
+      ],
+      "cwdPrefixes": []
+    },
+    "maintainance": {
+      "repos": [],
+      "groups": [
+        "maintainance-task-force"
+      ],
+      "bots": [
+        "chore-manager",
+        "context-manager",
+        "maintainance-bot"
+      ],
+      "cwdPrefixes": []
+    }
+  }
+}
