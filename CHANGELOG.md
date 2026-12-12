@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.9.3] - 2026-12-12
+
+### Fixed
+- **benchmarks**: add offline tiktoken SHA256 pre-check, start-to-end global deadline, micro-USD cost bound, full-pack manifest lock, and Arm B isolation
+
 ## [v0.9.2] - 2026-12-12
 
 ### Fixed
