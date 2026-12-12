@@ -60,23 +60,11 @@ All original artifacts (`grader_pack/`, `frozen/manifest_frozen.json`, `blind_sc
 
 ---
 
-## 3. Exact Technical Root Cause (Two Coupled Defects)
+## 3. Evidence and limits of the diagnosis
 
-### Root Cause 1 — `deepseek/deepseek-v4-flash` Default Reasoning Exhausts `max_tokens=800`
-1. `deepseek/deepseek-v4-flash` on OpenRouter runs with internal reasoning (`choices[0].message.reasoning`) enabled by default, and OpenRouter counts reasoning tokens against `max_tokens` (`usage.completion_tokens`).
-2. Even on the `8` complete answers, visible content length was far smaller than billed `api_output_tokens`:
-   - `nm-05` Arm A: `208` chars (`~55` tokens) visible vs **`570`** billed `api_output_tokens` (`~515` reasoning tokens).
-   - `cs-02` Arm C: `273` chars (`~75` tokens) visible vs **`540`** billed `api_output_tokens` (`~465` reasoning tokens).
-3. On `30 / 40` calls (`75%`), reasoning consumed all `800` output tokens (`api_output_tokens == 800`, `~3.0 s` wall time) before the model emitted a single visible token, returning `choices[0].message.content == ""` (likely with `finish_reason == "length"`).
-4. **Secondary finding on negative controls (`nm-01`, `nm-04`)**: On `nm-01` and `nm-04`, Arm A (no memory, `164` / `74` input tokens) completed in `549` / `102` output tokens (`7/8` and `8/8`), whereas Arm C (with irrelevant injected memory, `402` / `594` input tokens) burned through all `800` output tokens reasoning over the irrelevant context and returned `""` (`0/8`).
+All 32 anomalous outputs (30 empty and 2 truncated) hit `api_output_tokens == 800`. The eight complete answers fell below that ceiling. Reasoning exhausting the shared output budget is a **high-confidence hypothesis**. The historical log omitted both `finish_reason` and `reasoning_tokens`, so it cannot establish that reasoning caused every anomaly. The negative controls also cannot establish that injected context caused extra reasoning.
 
-### Root Cause 2 — Missing Telemetry & Answer-Validity Gate in `run_eval.mjs`
-Inspecting `benchmarks/memory-ab-eval/run_eval.mjs` (`runLiveLlmCall`, lines 555–580):
-1. **No `reasoning` control parameter** is sent in the OpenRouter request payload, and `max_tokens` is capped at `800`.
-2. **Missing response telemetry**: `runLiveLlmCall` extracts only `data.choices[0].message.content || ""` and `usage.prompt_tokens`/`completion_tokens`, dropping `choices[0].finish_reason`, `choices[0].message.reasoning` length, and `usage.completion_tokens_details.reasoning_tokens` — so `telemetry_meta.json` did not record `finish_reason` or `reasoning_tokens`.
-3. **Conflation of HTTP 200 with valid answer**: `runLiveLlmCall` treated `HTTP 200` + `content == ""` as a normal succeeded call, allowing `30/40` empty answers to silently pass into `blind_bundle.json`.
-
----
+The old harness sent no reasoning control and accepted HTTP success with empty content. OpenRouter's generic flags cannot guarantee provider-side enforcement. Any re-run requires fresh owner authorization and must begin its outbound phase with an identical-config synthetic probe containing no private context.
 
 ## 4. Per-Task Diagnostic Table (20 Tasks × 2 Arms)
 
@@ -105,17 +93,6 @@ Inspecting `benchmarks/memory-ab-eval/run_eval.mjs` (`runLiveLlmCall`, lines 555
 
 ---
 
-## 5. Minimal Verifiable Fix Proposal (For Reviewer & Owner Approval Before Any Re-Run)
+## 5. Re-run requirements
 
-No code has been modified in this diagnostic commit. Before authorizing a clean re-run, we recommend 3 surgical changes to `run_eval.mjs` + `tasks.json`:
-
-1. **Explicit Reasoning Control & Adequate Output Budget**:
-   - Option A (recommended for fast, deterministic memory A/B): pass `reasoning: { enabled: false }` (or `reasoning: { effort: "none" }`) in OpenRouter request body with `max_output_tokens = 1200` (keeping per-run cost `< $0.01 USD`).
-   - Option B (if testing with reasoning enabled): raise `max_output_tokens` to `4096` (and adjust `max_total_tokens_budget` to `240,000`, est. cost still `< $0.04 USD` on `deepseek-v4-flash`) so reasoning never starves final `content`.
-2. **Capture `finish_reason` & `reasoning_tokens` in `telemetry_meta.json`**:
-   - Record `finish_reason: data.choices[0].finish_reason`, `reasoning_tokens: usage.completion_tokens_details?.reasoning_tokens ?? null`, and `answer_chars: content.length` for every call (kept strictly in `private_audit/telemetry_meta.json`, never in `grader_pack/`).
-3. **Add Answer-Validity Gate (Distinguish HTTP 200 vs Valid Completion)**:
-   - Track `valid_non_empty_stop_rate` (`finish_reason === "stop"` AND `content.trim().length > 0`).
-   - Print a hard warning / non-zero validity flag (e.g., fail-fast or block blind-pack promotion if empty rate `> 5%` or truncated rate `> 10%`) so an empty-answer run is caught immediately before spending reviewer time on Stage 1 blind grading.
-4. **Offline Mock Unit Tests**:
-   - Add mock tests in `test_eval_harness.mjs` verifying `finish_reason="length"` + `content=""` triggers the answer-validity gate and records `reasoning_tokens` cleanly.
+Pin the same model and provider for the probe and both arms, disable fallback and reasoning, and send `max_tokens: 1600`. Require a valid probe with no reasoning output and zero or unavailable reasoning tokens. Keep response metadata in private audit files and discard reasoning text. Stop on the first failure. Only 40 valid answers across 20 complete pairs may enter a new blind pack. See the [fresh authorization brief](2026-12-12-step2-live-ac-authorization-brief.md).

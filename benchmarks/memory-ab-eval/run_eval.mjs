@@ -916,6 +916,63 @@ async function createOpenVikingRunner({ allowOvOutbound = false }) {
 // Live LLM Execution (Conservative Cost Bound + Unified Deadline + No Redirect)
 // ---------------------------------------------------------------------------
 
+const PROBE_PROMPT = "Reply with the single word OK.";
+function buildSystemPrompt(injectedContext) {
+  return [
+    "You are answering a benchmark task in strict read-only isolated mode.",
+    "Do NOT assume any external write actions. Be concise, accurate, and grounded.",
+    injectedContext ? `\nInjected Memory Context:\n${injectedContext}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function planAC(entries, model, guardrails, countTokensFn) {
+  const prompts = [buildSystemPrompt("") + "\n" + PROBE_PROMPT];
+  for (const { task, armA, armC } of entries) {
+    for (const arm of [armA, armC]) prompts.push(buildSystemPrompt(arm.formatted_context) + "\n" + task.prompt);
+  }
+  const counts = countTokensFn === countTokensTiktoken
+    ? countTokensBatchTiktoken(prompts) : prompts.map(text => countTokensFn(text));
+  const inputs = prompts.map((text, i) => computeConservativeInputTokenUpperBound(text, counts[i]));
+  const maxOutputTokens = guardrails.max_output_tokens ?? 1600;
+  const pricing = getModelPricing(model, guardrails);
+  return {
+    calls: prompts.length,
+    proxy_input: counts.reduce((a, b) => a + b, 0),
+    conservative_input: inputs.reduce((a, b) => a + b, 0),
+    reserved_output: prompts.length * maxOutputTokens,
+    reserved_micro_usd: inputs.reduce((sum, conservativeInputTokens) => sum +
+      computeConservativeReservedMicroUsd({ conservativeInputTokens, maxOutputTokens, pricing }), 0),
+  };
+}
+
+function inspectCompletion(httpOk, data) {
+  const choice = data?.choices?.[0];
+  const message = choice?.message;
+  const content = message?.content;
+  const invalidReason = !httpOk ? "http_error"
+    : data?.error != null || choice?.error != null ? "api_error"
+    : choice?.finish_reason !== "stop" ? "finish_reason"
+    : typeof content !== "string" || !content.trim() ? "empty_content"
+    : message.tool_calls != null && (!Array.isArray(message.tool_calls) || message.tool_calls.length) ? "tool_calls"
+    : message.refusal != null && message.refusal !== "" ? "refusal"
+    : null;
+  return {
+    http_ok: httpOk,
+    finish_reason: choice?.finish_reason ?? null,
+    native_finish_reason: choice?.native_finish_reason ?? null,
+    completion_tokens: data?.usage?.completion_tokens ?? null,
+    reasoning_tokens: data?.usage?.completion_tokens_details?.reasoning_tokens ?? null,
+    reasoning_present: Boolean(message?.reasoning || message?.reasoning_content || message?.reasoning_details?.length),
+    visible_content_chars: typeof content === "string" ? content.length : 0,
+    response_model: data?.model ?? null,
+    response_provider: data?.provider ?? null,
+    valid_answer: invalidReason === null,
+    invalid_reason: invalidReason,
+  };
+}
+
 export async function runLiveLlmCall({
   model,
   prompt,
@@ -929,16 +986,9 @@ export async function runLiveLlmCall({
   countTokensFn = countTokensTiktoken,
   allowInsecureLocalhostForTest = false,
 }) {
-  const systemPrompt = [
-    "You are answering a benchmark task in strict read-only isolated mode.",
-    "Do NOT assume any external write actions. Be concise, accurate, and grounded.",
-    injectedContext ? `\nInjected Memory Context:\n${injectedContext}` : "",
-  ]
-    .filter(Boolean)
-    .join("\n");
-
+  const systemPrompt = buildSystemPrompt(injectedContext);
   const fullPromptText = `${systemPrompt}\n${prompt}`;
-  const maxOutputTokens = guardrails.max_output_tokens || 800;
+  const maxOutputTokens = guardrails.max_output_tokens ?? 1600;
   const o200kProxyTokens = countTokensFn(fullPromptText);
   const conservativeInputTokens = computeConservativeInputTokenUpperBound(fullPromptText, o200kProxyTokens);
   const endpoint = `${baseUrl.replace(/\/$/, "")}/chat/completions`;
@@ -982,6 +1032,8 @@ export async function runLiveLlmCall({
         model,
         temperature: 0,
         max_tokens: maxOutputTokens,
+        reasoning: { enabled: false },
+        provider: { only: [guardrails.provider_only ?? "deepseek"], allow_fallbacks: false },
         messages: [
           { role: "system", content: systemPrompt },
           { role: "user", content: prompt },
@@ -992,35 +1044,35 @@ export async function runLiveLlmCall({
     if (res.status >= 300 && res.status < 400) {
       throw new Error(`OUTBOUND_BLOCKED: HTTP redirect (${res.status}) rejected`);
     }
-    if (!res.ok) throw new Error(`LLM HTTP ${res.status}`);
-    const data = await res.json();
-    const content = data?.choices?.[0]?.message?.content || "";
-    const usage = data?.usage || null;
-    if (!usage || typeof usage.prompt_tokens !== "number" || typeof usage.completion_tokens !== "number") {
-      throw new Error("LLM response missing real API usage token counts");
-    }
-    const inputTokens = usage.prompt_tokens;
-    const outputTokens = usage.completion_tokens;
-    const totalTokens = usage.total_tokens ?? inputTokens + outputTokens;
+    const data = await res.json().catch(() => null);
+    const telemetry = inspectCompletion(res.ok === true, data);
+    const usage = data?.usage;
+    const inputTokens = usage?.prompt_tokens ?? null;
+    const outputTokens = telemetry.completion_tokens;
+    const metered = [inputTokens, outputTokens].every(n => Number.isSafeInteger(n) && n >= 0);
+    const totalTokens = metered ? inputTokens + outputTokens : null;
     const pricing = getModelPricing(model, guardrails);
-    const actualMicroUsd = Math.ceil(inputTokens * pricing.input_usd + outputTokens * pricing.output_usd);
-    const costUsd = actualMicroUsd / 1e6;
+    const actualMicroUsd = metered ? Math.ceil(inputTokens * pricing.input_usd + outputTokens * pricing.output_usd) : null;
+    const costUsd = metered ? actualMicroUsd / 1e6 : null;
 
+    // Missing usage never releases the reservation or fabricates billed counts.
     if (budgetState) {
-      budgetState.totalTokens += totalTokens;
-      budgetState.totalCostMicroUsd = (budgetState.totalCostMicroUsd || 0) + actualMicroUsd;
+      budgetState.totalTokens += totalTokens ?? (conservativeInputTokens + maxOutputTokens);
+      budgetState.totalCostMicroUsd = (budgetState.totalCostMicroUsd || 0) + (actualMicroUsd ??
+        computeConservativeReservedMicroUsd({ conservativeInputTokens, maxOutputTokens, pricing }));
       budgetState.totalCostUsd = budgetState.totalCostMicroUsd / 1e6;
     }
 
     return {
-      answer: content,
+      telemetry,
+      answer: telemetry.valid_answer ? data.choices[0].message.content : "",
       wall_ms: wallMs,
       input_tokens: inputTokens,
       output_tokens: outputTokens,
       total_tokens: totalTokens,
       cost_micro_usd: actualMicroUsd,
       cost_usd: costUsd,
-      tool_calls: 0,
+      tool_calls: data?.choices?.[0]?.message?.tool_calls?.length ?? 0,
     };
   } finally {
     clearTimeout(timer);
@@ -1085,7 +1137,7 @@ export function writeSeparatedArtifacts({
   telemetryMeta,
   rubricPath = RUBRIC_PATH,
 }) {
-  mkdirSync(graderDir, { recursive: true });
+  if (blindBundle) mkdirSync(graderDir, { recursive: true });
   mkdirSync(privateDir, { recursive: true });
   chmodSync(privateDir, 0o700);
 
@@ -1369,7 +1421,67 @@ export async function runBenchmarkPipeline({
     const acRecords = [];
     const acBlindEntries = [];
     const acBlindKeys = [];
-    const acTelemetry = [];
+    const effectiveGraderDir = graderDir || join(outDir, "grader_pack");
+    const effectivePrivateDir = privateDir || join(outDir, "private_audit");
+
+    const runId = `run-${Date.now()}-${randomInt(100000, 999999)}`;
+    const plan = planAC(preflightEntries, model, guardrails, countTokensFn);
+    const acTelemetry = tasks.map(task => ({
+      task_id: task.id,
+      category: task.category,
+      memory_needed: task.memory_needed,
+      strict_paired_ac: true,
+      model,
+      arms: Object.fromEntries(acArmKeys.map(k => [k, { status: "not_requested" }])),
+    }));
+    let validAnswers = 0;
+    const audit = { run_id: runId, model, tasks: acTelemetry };
+    const requiredPairs = 20;
+
+    function abortRun(reason) {
+      writeFileSync(join(effectivePrivateDir, "telemetry_meta.json"),
+        JSON.stringify({ ...audit, valid_answers: validAnswers, aborted: reason }, null, 2) + "\n",
+        { mode: 0o600, flag: "wx" });
+      throw new Error(`DELIVERY_BLOCKED: ${reason}, valid answers ${validAnswers}/${requiredPairs * 2}`);
+    }
+
+    async function checkedCall(target, prompt, injectedContext, probe = false) {
+      let result;
+      try {
+        result = await runLiveLlmCall({
+          model, prompt, injectedContext, apiKey: llmApiKey, baseUrl: llmBaseUrl,
+          allowPrivateOutbound, guardrails, budgetState, fetchImpl, countTokensFn, allowInsecureLocalhostForTest,
+        });
+      } catch {
+        Object.assign(target, inspectCompletion(false, null), { status: "failed", invalid_reason: "request_failed" });
+        abortRun(probe ? "probe_failed" : "request_failed");
+      }
+      Object.assign(target, result.telemetry, {
+        status: "requested", llm_wall_ms: result.wall_ms, api_input_tokens: result.input_tokens,
+        api_output_tokens: result.output_tokens, api_total_tokens: result.total_tokens,
+        cost_usd: result.cost_usd, tool_calls: result.tool_calls,
+      });
+      if (probe) {
+        target.passed = target.valid_answer && !target.reasoning_present &&
+          (target.reasoning_tokens === 0 || target.reasoning_tokens === null);
+        if (!target.passed) abortRun("probe_failed");
+      } else if (!target.valid_answer) abortRun("invalid_answer");
+      return result;
+    }
+
+    if (mode === "live") {
+      if (tasks.length !== requiredPairs || new Set(tasks.map(t => t.id)).size !== requiredPairs)
+        throw new Error("DELIVERY_BLOCKED: full distinct task set required");
+      if (existsSync(effectiveGraderDir) || existsSync(effectivePrivateDir) ||
+          resolve(effectiveGraderDir) === resolve(effectivePrivateDir) ||
+          resolve(effectiveGraderDir).startsWith(resolve(effectivePrivateDir) + "/") ||
+          resolve(effectivePrivateDir).startsWith(resolve(effectiveGraderDir) + "/"))
+        throw new Error("DELIVERY_BLOCKED: fresh separate output directories required");
+      mkdirSync(dirname(effectivePrivateDir), { recursive: true });
+      mkdirSync(effectivePrivateDir, { mode: 0o700 });
+      audit.probe = {};
+      await checkedCall(audit.probe, PROBE_PROMPT, "", true);
+    }
 
     const bRecords = [];
     const bBlindEntries = [];
@@ -1377,25 +1489,24 @@ export async function runBenchmarkPipeline({
     const bTelemetry = [];
 
     for (const { task, armA, armB, armC } of preflightEntries) {
-      assertWithinDeadline(budgetState, `phase2_task:${task.id}`);
+      if (mode !== "live") assertWithinDeadline(budgetState, `phase2_task:${task.id}`);
       const acArmsMap = { arm_a_no_memory: armA, arm_c_cortex_md: armC };
 
       if (mode === "live") {
         // Strict A/C paired calls
         const acLlm = {};
         for (const armName of acArmKeys) {
-          acLlm[armName] = await runLiveLlmCall({
-            model,
-            prompt: task.prompt,
-            injectedContext: acArmsMap[armName].formatted_context,
-            apiKey: llmApiKey,
-            baseUrl: llmBaseUrl,
-            allowPrivateOutbound,
-            guardrails,
-            budgetState,
-            fetchImpl,
-            countTokensFn,
-            allowInsecureLocalhostForTest,
+          const arm = acArmsMap[armName];
+          const target = acTelemetry[acRecords.length].arms[armName];
+          const result = await checkedCall(target, task.prompt, arm.formatted_context);
+          validAnswers++;
+          acLlm[armName] = result;
+          Object.assign(target, {
+            recall_latency_ms: arm.latency_ms,
+            end_to_end_ms: Math.round((arm.latency_ms + result.wall_ms) * 100) / 100,
+            injected_tokens_o200k_proxy: arm.injected_tokens,
+            hits: arm.hits,
+            vector_degraded: Boolean(arm.vector_degraded),
           });
         }
         const permAC = shuffleArmsForTask(acArmKeys);
@@ -1409,32 +1520,6 @@ export async function runBenchmarkPipeline({
           candidates: { X: acLlm[permAC.X].answer, Y: acLlm[permAC.Y].answer },
         });
         acBlindKeys.push({ task_id: task.id, mapping: permAC });
-        acTelemetry.push({
-          task_id: task.id,
-          category: task.category,
-          memory_needed: task.memory_needed,
-          strict_paired_ac: true,
-          model,
-          arms: Object.fromEntries(
-            acArmKeys.map((k) => [
-              k,
-              {
-                recall_latency_ms: acArmsMap[k].latency_ms,
-                llm_wall_ms: acLlm[k].wall_ms,
-                end_to_end_ms: Math.round((acArmsMap[k].latency_ms + acLlm[k].wall_ms) * 100) / 100,
-                injected_tokens_o200k_proxy: acArmsMap[k].injected_tokens,
-                hits: acArmsMap[k].hits,
-                vector_degraded: Boolean(acArmsMap[k].vector_degraded),
-                api_input_tokens: acLlm[k].input_tokens,
-                api_output_tokens: acLlm[k].output_tokens,
-                api_total_tokens: acLlm[k].total_tokens,
-                cost_usd: acLlm[k].cost_usd,
-                tool_calls: acLlm[k].tool_calls,
-              },
-            ]),
-          ),
-        });
-
         // Completely separate Arm B observation pack (NEVER mixed into A/C grader_pack)
         if (armB) {
           const bLlm = await runLiveLlmCall({
@@ -1450,6 +1535,10 @@ export async function runBenchmarkPipeline({
             countTokensFn,
             allowInsecureLocalhostForTest,
           });
+          if (!bLlm.telemetry.valid_answer) {
+            audit.observation_failure = { task_id: task.id, ...bLlm.telemetry };
+            abortRun("invalid_answer");
+          }
           bBlindEntries.push({
             task_id: task.id,
             category: task.category,
@@ -1468,6 +1557,7 @@ export async function runBenchmarkPipeline({
             model,
             arms: {
               arm_b_openviking: {
+                ...bLlm.telemetry,
                 recall_latency_ms: armB.latency_ms,
                 llm_wall_ms: bLlm.wall_ms,
                 end_to_end_ms: Math.round((armB.latency_ms + bLlm.wall_ms) * 100) / 100,
@@ -1515,9 +1605,12 @@ export async function runBenchmarkPipeline({
       }
     }
 
+    if (mode === "live" && (validAnswers !== requiredPairs * 2 || acBlindEntries.length !== requiredPairs ||
+        !acTelemetry.every(t => acArmKeys.every(k => t.arms[k].valid_answer)))) abortRun("incomplete_pairs");
     const generatedAt = new Date().toISOString();
-    const runId = `run-${Date.now()}-${randomInt(100000, 999999)}`;
     const acSummary = {
+      ac_plan: plan,
+      valid_answers: validAnswers,
       run_id: runId,
       generated_at: generatedAt,
       mode,
@@ -1542,9 +1635,6 @@ export async function runBenchmarkPipeline({
       tasks: acRecords,
     };
 
-    const effectiveGraderDir = graderDir || join(outDir, "grader_pack");
-    const effectivePrivateDir = privateDir || join(outDir, "private_audit");
-
     const acFiles = writeSeparatedArtifacts({
       graderDir: effectiveGraderDir,
       privateDir: effectivePrivateDir,
@@ -1555,7 +1645,7 @@ export async function runBenchmarkPipeline({
           ? buildBlindBundle(acBlindEntries, { runId, generatedAt, pilotNotice: suite.pilot_notice, armLabels: acLabels, packType: "strict_paired_ac" })
           : null,
       blindKey: mode === "live" ? { run_id: runId, generated_at: generatedAt, pack_type: "strict_paired_ac", arm_labels: acLabels, keys: acBlindKeys } : null,
-      telemetryMeta: mode === "live" ? { run_id: runId, generated_at: generatedAt, pack_type: "strict_paired_ac", model, tasks: acTelemetry } : null,
+      telemetryMeta: mode === "live" ? { run_id: runId, generated_at: generatedAt, pack_type: "strict_paired_ac", model, tasks: acTelemetry, probe: audit.probe, valid_answers: validAnswers } : null,
     });
 
     // Separate Arm B observation directory tree (never touches A/C grader_pack or private_audit)
@@ -1607,7 +1697,7 @@ async function main() {
   const tasks = args.onlyTaskIds ? suite.tasks.filter((t) => args.onlyTaskIds.has(t.id)) : suite.tasks;
   if (tasks.length === 0) throw new Error("No tasks selected.");
 
-  const envSecrets = loadEnvFileQuiet(CORTEX_ENV_FILE);
+  const envSecrets = args.mode === "live" ? loadEnvFileQuiet(CORTEX_ENV_FILE) : {};
   const llmApiKey =
     process.env.CORTEX_MD_LLM_KEY || process.env.OPENROUTER_API_KEY || envSecrets.OPENROUTER_API_KEY || "";
   const llmBaseUrl = process.env.CORTEX_MD_LLM_URL || "https://openrouter.ai/api/v1";
@@ -1631,6 +1721,10 @@ async function main() {
     llmBaseUrl,
   });
 
+  if (args.mode === "live") {
+    console.log(JSON.stringify({ valid_answers: summary.valid_answers }));
+    return;
+  }
   console.log(
     JSON.stringify(
       {
@@ -1642,6 +1736,7 @@ async function main() {
         arm_b_observation_dir: armBFiles ? dirname(armBFiles.graderDir) : null,
         comparison_stratification: summary.comparison_stratification,
         arm_c: summary.arms.arm_c_cortex_md,
+        ac_plan: summary.ac_plan,
       },
       null,
       2,

@@ -68,6 +68,20 @@ function makeTempGitMemoryRepo() {
   return dir;
 }
 
+// Repeated fixture prompts still use the verified offline vocabulary.
+function fixtureCounter() {
+  verifyOfflineTiktokenVocab();
+  const counts = new Map();
+  return text => {
+    if (!counts.has(text)) counts.set(text, countTokensTiktoken(text));
+    return counts.get(text);
+  };
+}
+
+function expandFixture(tasks) {
+  for (let i = 2; i <= 20; i++) tasks.push({ ...tasks[0], id: "cs-" + String(i).padStart(2, "0") });
+}
+
 function makeMinimalSuite(tasks) {
   return {
     schema_version: "2.2.0",
@@ -82,7 +96,7 @@ function makeMinimalSuite(tasks) {
       forbid_redirects: true,
       llm_domain_allowlist: ["openrouter.ai"],
       llm_model_allowlist: ["deepseek/deepseek-v4-flash"],
-      max_output_tokens: 800,
+      max_output_tokens: 1600,
       per_request_timeout_ms: 5000,
       total_run_timeout_ms: 60000,
       max_total_tokens_budget: 100000,
@@ -306,6 +320,7 @@ test("Real Local Mock HTTP Server E2E: authorized flow, Arm B isolation, pack_ma
       JSON.stringify({
         choices: [
           {
+            finish_reason: "stop",
             message: {
               content: isArmB
                 ? "Arm B answer: port 8080."
@@ -349,12 +364,14 @@ test("Real Local Mock HTTP Server E2E: authorized flow, Arm B isolation, pack_ma
         forbidden_post_task_keywords: [],
       },
     ];
+    expandFixture(tasks);
     const suite = makeMinimalSuite(tasks);
     const port = server.address().port;
 
     const { summary, files, armBFiles } = await runBenchmarkPipeline({
       suite,
       tasks,
+      countTokensFn: fixtureCounter(),
       mode: "live",
       outDir,
       graderDir: customGraderDir,
@@ -377,8 +394,8 @@ test("Real Local Mock HTTP Server E2E: authorized flow, Arm B isolation, pack_ma
       }),
     });
 
-    // 2 calls for A/C + 1 call for separate Arm B = 3 total real local HTTP calls
-    assert.equal(serverRequests, 3);
+    // Synthetic probe + A/C + separate Arm B
+    assert.equal(serverRequests, 61);
 
     // Strict A/C pack MUST contain ONLY Arm A & Arm C (X/Y), NEVER Arm B!
     assert.deepEqual(summary.active_arms, ["arm_a_no_memory", "arm_c_cortex_md"]);
@@ -407,13 +424,11 @@ test("Real Local Mock HTTP Server E2E: authorized flow, Arm B isolation, pack_ma
       return readFileSync(p, enc);
     };
 
-    const goodIsX = acBundle.tasks[0].candidates.X.includes("8080");
-    const validScoresMap = {
-      "cs-01": {
-        X: goodIsX ? { correctness: 3, constraints: 3, evidence: 2, misdirection: 0 } : { correctness: 0, constraints: 1, evidence: 0, misdirection: 0 },
-        Y: goodIsX ? { correctness: 0, constraints: 1, evidence: 0, misdirection: 0 } : { correctness: 3, constraints: 3, evidence: 2, misdirection: 0 },
-      },
-    };
+    const good = { correctness: 3, constraints: 3, evidence: 2, misdirection: 0 };
+    const bad = { correctness: 0, constraints: 1, evidence: 0, misdirection: 0 };
+    const validScoresMap = Object.fromEntries(acBundle.tasks.map(task => [
+      task.task_id, task.candidates.X.includes("8080") ? { X: good, Y: bad } : { X: bad, Y: good },
+    ]));
     const gradesSha = computeGradesSha256(validScoresMap);
     const scoresPath = join(outDir, "blind_scores.json");
 
@@ -458,7 +473,7 @@ test("Real Local Mock HTTP Server E2E: authorized flow, Arm B isolation, pack_ma
       readFileFn: trackedRead,
     });
     assert.equal(keyReadCount, 1);
-    assert.equal(report.strict_paired_ac_summary.wins, 1);
+    assert.equal(report.strict_paired_ac_summary.wins, 20);
     assert.equal(report.strict_paired_ac_summary.aggregate_memory_needed_token_reduction_pct, 0.5);
     assert.equal(report.accuracy_by_arm.arm_c_cortex_md.pass_rate, 1);
     assert.equal(report.accuracy_by_arm.arm_a_no_memory.pass_rate, 0);
@@ -724,7 +739,7 @@ test("External frozen digest rejects same-file forged grades_sha256 (0 key reads
     ok: true,
     status: 200,
     json: async () => ({
-      choices: [{ message: { content: "Answer" } }],
+      choices: [{ finish_reason: "stop", message: { content: "Answer" } }],
       usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 },
     }),
   });
@@ -744,10 +759,12 @@ test("External frozen digest rejects same-file forged grades_sha256 (0 key reads
     const tasks = [
       { id: "cs-01", category: "cross_session_reuse", memory_needed: true, as_of_ts: "2026-12-11T00:00:00Z", fixed_domain: "demo", ov_peer_id: "demo", prompt: "Alpha", rubric_anchors: [], forbidden_future_facts: [], forbidden_post_task_keywords: [] },
     ];
+    expandFixture(tasks);
     const suite = makeMinimalSuite(tasks);
     const { summary, files } = await runBenchmarkPipeline({
       suite,
       tasks,
+      countTokensFn: fixtureCounter(),
       mode: "live",
       outDir,
       allowPrivateOutbound: true,
@@ -762,6 +779,7 @@ test("External frozen digest rejects same-file forged grades_sha256 (0 key reads
         Y: { correctness: 1, constraints: 1, evidence: 0, misdirection: 0 },
       },
     };
+    for (const task of tasks) origScoresMap[task.id] = origScoresMap["cs-01"];
     const origGradesSha = computeGradesSha256(origScoresMap);
 
     // External immutable frozen digest file (held outside grader_pack/)
@@ -782,6 +800,7 @@ test("External frozen digest rejects same-file forged grades_sha256 (0 key reads
         Y: { correctness: 3, constraints: 3, evidence: 2, misdirection: 0 },
       },
     };
+    for (const task of tasks) forgedScoresMap[task.id] = forgedScoresMap["cs-01"];
     const forgedScoresPath = join(outDir, "forged_scores.json");
     writeFileSync(
       forgedScoresPath,
@@ -860,5 +879,134 @@ test("External frozen digest rejects same-file forged grades_sha256 (0 key reads
   } finally {
     rmSync(outDir, { recursive: true, force: true });
     rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("Loopback Chat Completions payload, strict validity and nullable usage telemetry", async () => {
+  verifyOfflineTiktokenVocab();
+  const requests = [];
+  let response;
+  const server = createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    requests.push(JSON.parse(raw));
+    res.end(JSON.stringify(response));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const cases = [
+      [{ content: "   " }, "stop", {}, "empty_content"],
+      [{ content: null }, "stop", {}, "empty_content"],
+      [{ content: "partial" }, "length", {}, "finish_reason"],
+      [{ content: "" }, "length", {}, "finish_reason"],
+      [{ content: "text" }, "stop", { error: { code: 500 } }, "api_error"],
+      [{ content: "text", tool_calls: [{}] }, "stop", {}, "tool_calls"],
+      [{ content: "text", refusal: "no" }, "stop", {}, "refusal"],
+      [{ content: "2+2=5", tool_calls: [], refusal: "" }, "stop", {}, null],
+      [{ content: "text" }, "stop", { usage: { prompt_tokens: 12, completion_tokens: 3 } }, null],
+    ];
+    for (const [message, finish_reason, extra, expected] of cases) {
+      response = { choices: [{ message, finish_reason, native_finish_reason: "native" }],
+        model: "actual-model", provider: "actual-provider", ...extra };
+      const { telemetry } = await runLiveLlmCall({
+        prompt: "Demo", injectedContext: "", model: "deepseek/deepseek-v4-flash",
+        baseUrl: `http://127.0.0.1:${server.address().port}`, allowInsecureLocalhostForTest: true,
+        guardrails: makeMinimalSuite([]).outbound_guardrails,
+      });
+      assert.equal(telemetry.valid_answer, expected === null);
+      assert.equal(telemetry.invalid_reason, expected);
+      assert.equal(telemetry.reasoning_tokens, null);
+      assert.equal(telemetry.http_ok, true);
+      assert.equal(telemetry.finish_reason, finish_reason);
+      assert.equal(telemetry.native_finish_reason, "native");
+      assert.equal(telemetry.response_model, "actual-model");
+      assert.equal(telemetry.response_provider, "actual-provider");
+      assert.equal(telemetry.completion_tokens, extra.usage?.completion_tokens ?? null);
+      assert.equal(telemetry.visible_content_chars, message.content?.length ?? 0);
+      checkPayload(requests.at(-1));
+    }
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+function checkPayload(body) {
+  assert.equal(body.model, "deepseek/deepseek-v4-flash");
+  assert.equal(body.max_tokens, 1600);
+  assert.ok(!("max_output_tokens" in body));
+  assert.deepEqual(body.reasoning, { enabled: false });
+  assert.deepEqual(body.provider, { only: ["deepseek"], allow_fallbacks: false });
+}
+
+test("Loopback probe gates private calls, first invalid aborts, only 40 valid answers release 20 pairs", async () => {
+  verifyOfflineTiktokenVocab();
+  const repoDir = makeTempGitMemoryRepo();
+  const root = mkdtempSync(join(tmpdir(), "cortex-probe-"));
+  let scenario;
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    requests.push(JSON.parse(raw));
+    const probe = requests.length === 1;
+    const message = { content: scenario === "invalid" && requests.length === 3 ? " " : "OK" };
+    if (probe && scenario === "text") message.reasoning_content = "discard-me";
+    if (probe && scenario === "reasoning") message.reasoning = "discard-me";
+    if (probe && scenario === "http") res.statusCode = 503;
+    res.end(JSON.stringify({
+      choices: [{ message, finish_reason: probe && scenario === "short" ? "length" : "stop" }],
+      usage: { prompt_tokens: 10, completion_tokens: 5,
+        completion_tokens_details: { reasoning_tokens: probe && scenario === "tokens" ? 4 : 0 } },
+    }));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    writeFileSync(join(repoDir, "domains/demo/entities/alpha.md"),
+      '---\ndomain: demo\ncategory: entity\ntitle: "Alpha"\nl0: "Alpha"\ncreated_at: "2026-12-10T09:00:00Z"\nupdated_at: "2026-12-10T09:00:00Z"\n---\n\n## Overview\n- Alpha\n');
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "doc"], {
+      GIT_AUTHOR_DATE: "2026-12-10T10:00:00Z", GIT_COMMITTER_DATE: "2026-12-10T10:00:00Z",
+    });
+    const tasks = Array.from({ length: 20 }, (_, i) => ({
+      id: "t" + i, category: "cross_session_reuse", memory_needed: true, as_of_ts: "2026-12-11T00:00:00Z",
+      fixed_domain: "demo", prompt: "Private task", rubric_anchors: [], forbidden_future_facts: [],
+      forbidden_post_task_keywords: [],
+    }));
+    const countTokensFn = fixtureCounter();
+    const suite = JSON.parse(readFileSync(new URL("./tasks.json", import.meta.url), "utf8"));
+    const fixture = makeMinimalSuite(tasks);
+    fixture.outbound_guardrails = suite.outbound_guardrails;
+    for (scenario of ["tokens", "text", "reasoning", "http", "short", "invalid", "success"]) {
+      requests.length = 0;
+      const outDir = join(root, scenario);
+      const run = () => runBenchmarkPipeline({
+        countTokensFn, suite: fixture, tasks, repoDir, outDir, mode: "live", allowPrivateOutbound: true,
+        llmBaseUrl: `http://127.0.0.1:${server.address().port}`, allowInsecureLocalhostForTest: true,
+        armCRunner: async () => ({ ok: true, hits: 1, latency_ms: 1, injected_tokens: 1,
+          leak_hits: [], formatted_context: "Private memory" }),
+      });
+      const success = scenario === "success";
+      const invalid = scenario === "invalid";
+      if (success) await run();
+      else await assert.rejects(run, invalid ? /invalid_answer/ : /probe_failed/);
+      assert.equal(requests.length, success ? 41 : invalid ? 3 : 1);
+      requests.forEach(checkPayload);
+      assert.doesNotMatch(JSON.stringify(requests[0]), /Private|Injected Memory/);
+      if (success || invalid) assert.match(JSON.stringify(requests[2]), /Private memory/);
+      assert.equal(existsSync(join(outDir, "grader_pack")), success);
+      const raw = readFileSync(join(outDir, "private_audit/telemetry_meta.json"), "utf8");
+      assert.doesNotMatch(raw, /discard-me/);
+      const audit = JSON.parse(raw);
+      assert.equal(audit.probe.passed, success || invalid);
+      assert.equal(audit.valid_answers, success ? 40 : invalid ? 1 : 0);
+      const arms = audit.tasks.flatMap(t => Object.values(t.arms));
+      assert.equal(arms.filter(a => a.status === "not_requested").length, 41 - requests.length);
+      if (invalid) assert.equal(arms[1].invalid_reason, "empty_content");
+      if (success) assert.equal(arms.filter(a => a.valid_answer).length, 40);
+    }
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
   }
 });

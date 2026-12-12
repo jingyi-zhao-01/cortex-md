@@ -12,8 +12,16 @@
 - `rubric.md` — Two-stage blind grading protocol and SHA-256-bound `blind_scores.json` schema (`locked: true` + `blind_bundle_sha256`).
 - `run_eval.mjs` — Strict two-phase runner (Phase 1 100% pre-flight across all tasks -> Phase 2 guarded LLM calls), per-task isolated SQLite copy (zero exposure write-back), dynamic `2-arm (X/Y)` & `3-arm (X/Y/Z)` anonymization, and physical `grader_pack/` vs `private_audit/` (`0600`) output separation.
 - `unblind.mjs` — SHA-256-bound hard-locked unblinder; verifies `locked: true`, `blind_bundle_sha256`, completeness, and key path confinement BEFORE reading `blind_key.json`.
-- `test_eval_harness.mjs` — 100% offline mock unit & integration tests (**`8` suites**: offline `tiktoken` SHA-256 pre-check, 4-class leak attacks, enhanced 6-recall forward/reverse order invariance, real local HTTP mock server E2E with Arm B isolation and 1-byte `rubric.md` tamper lock, unified global deadline + conservative micro-USD cost bound + 302 redirect rejection, production Hook parity, integration last-task/OV-failure 0-request proofs, and external immutable frozen digest + `run_id`/manifest binding checks).
+- `test_eval_harness.mjs` — 100% offline mock unit & integration tests (**`10` offline tests** covering offline `tiktoken` SHA-256 pre-check, 4-class leak attacks, enhanced 6-recall forward/reverse order invariance, real local HTTP mock server E2E with Arm B isolation and 1-byte `rubric.md` tamper lock, unified global deadline + conservative micro-USD cost bound + 302 redirect rejection, production Hook parity, integration last-task/OV-failure 0-request proofs, external immutable frozen digest + `run_id`/manifest binding checks, loopback payload and response validity, and probe failure / 40-answer delivery).
 - `test_routing_drift.mjs` — Standalone **synthetic** CWD routing-drift probe matrix.
+
+## Step 2 release rules
+
+The offline dry-run computes the 41-call reservation without contacting a provider. After fresh owner authorization and full Phase 1 isolation checks, a synthetic prompt with no task or memory data goes first. All calls use `deepseek/deepseek-v4-flash`, provider `only: ["deepseek"]`, `allow_fallbacks: false`, `reasoning: { enabled: false }`, temperature zero and Chat Completions `max_tokens: 1600`. The probe must return a valid answer with zero or unavailable reasoning tokens and no reasoning output.
+
+A valid response requires HTTP success, no embedded error, `finish_reason === "stop"`, nonblank string content, no tool calls and no refusal. Graders assess correctness. Missing usage stays null and retains the conservative reservation. Only the aggregate valid count is public before unblinding. A failure stops all requests, records diagnostics and pending `not_requested` slots in `private_audit/telemetry_meta.json`, and withholds the grader pack. Reasoning text is never saved.
+
+Use fresh, separate, nonexistent output directories. Only 40 valid answers in 20 distinct complete pairs release a pack. No partial live runs, retries, provider switching or reuse of prior results. See the [authorization brief](../reports/2026-12-12-step2-live-ac-authorization-brief.md).
 
 ## Usage
 

@@ -18,7 +18,8 @@
     "llm_model_allowlist": [
       "deepseek/deepseek-v4-flash"
     ],
-    "max_output_tokens": 800,
+    "max_output_tokens": 1600,
+    "provider_only": "deepseek",
     "per_request_timeout_ms": 30000,
     "total_run_timeout_ms": 300000,
     "max_total_tokens_budget": 120000,

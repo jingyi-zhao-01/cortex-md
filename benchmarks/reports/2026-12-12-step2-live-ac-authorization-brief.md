@@ -1,9 +1,9 @@
 # Step 2 正式 A/C Live 评测 — 主人外发授权简报
 
 - **生成时间**：`2026-12-12`
-- **评测范围**：严格 2 组配对试验 **Arm A (`no_memory`) vs Arm C (`cortex_md`)**，共 `20` 题（`40` 次模型请求）。
+- **评测范围**：严格 2 组配对试验 **Arm A (`no_memory`) vs Arm C (`cortex_md`)**，共 `20` 题。先发 1 次无私有内容的合成探针，再发 40 次任务请求，最多 41 次。
 - **明确排除项**：**严格关闭 OpenViking（Arm B）与远端 Embedding**（Arm C 使用受控离线 `local-hash-256` 从零重建的 `9ffbe7ab` 历史快照索引；Arm B 如需观察评估，须另行单独授权并在 A/C 盲评冻结后独立评阅）。
-- **技术签核状态**：Tech Lead (`reviewer`) 已在 bubblewrap 空 HOME 断网沙盒中通过受控离线框架终审，本地离线测试 **`8 / 8` 套件全部 PASS**。
+- **已准备好申请主人重新授权，尚未获准外发。** 原授权不沿用。本次仅完成 10/10 离线测试和 20 题断网演练，错误、泄漏、外发均为 0。未向真实服务商发送探针。
 
 ---
 
@@ -50,61 +50,30 @@
 
 ---
 
-## 三、精确外发配置与实时报价（`2026-12-12` 公开只读核实）
+## 三、固定配置、预算与时间
 
-- **目标端点**：`https://openrouter.ai/api/v1/chat/completions`（仅允许 `https:` + 域名白名单 `openrouter.ai` + `redirect: "error"` 禁止重定向）。
-- **核实后的真实模型 ID 与公开报价**（只读查询 `https://openrouter.ai/api/v1/models`，未携带私有数据）：
-  - **推荐模型**：`deepseek/deepseek-v4-flash`（上下文 `1,048,576`）
-    - 输入单价：**`$0.0900 / 1M tokens`**
-    - 输出单价：**`$0.1800 / 1M tokens`**
-  - （备选相近型号：`deepseek/deepseek-v4.1-flash`，输入 `$0.0500/1M`、输出 `$0.4800/1M`）
-- **40 次请求（A/C 20 题 × 2 组）费用预估**：
-  - 预计总输入约 `~18,000–25,000 tokens`，总输出约 `~12,000–25,000 tokens`（单次 `max_output_tokens = 800`）；
-  - 按 `deepseek/deepseek-v4-flash` 实时单价估算，全套 40 次调用总费用约 **`$0.004 – $0.008 USD`**（远低于 `$0.50` 硬上限）。
-- **计划预算与超时护栏**：
-  - 计划总 Token 上限：`120,000 tokens`
-  - 费用硬上限：**`$0.50 USD`**（软件侧采用保守输入上界 + 整数微美元向上取整预留）
-  - 单次请求超时：`30 s` | 全局软件截止：`300 s` | **外部 OS 硬截止：`timeout -k 10 300s`**
-  - 严格参数：`--allow-private-outbound` 开启，**不传** `--allow-ov-outbound`、**不传** `--allow-remote-embed`。
+- 仅访问 `https://openrouter.ai/api/v1/chat/completions`，禁止重定向。探针与 A/C 使用相同的 `deepseek/deepseek-v4-flash`、`temperature: 0`、`max_tokens: 1600`、`reasoning: { enabled: false }`、`provider: { only: ["deepseek"], allow_fallbacks: false }`。本次离线工作未验证该路由的可用性或实际报价。
+- 按仓库已记录的每百万输入 $0.09、输出 $0.18 估算。41 条完整提示的离线代理计数为 11,781。逐次按字节、字符与代理计数取保守上界并加消息开销，**输入预留 28,809，输出预留 41 × 1,600 = 65,600，共 94,409 tokens**，低于 120,000 上限。每次向上取整至微美元后合计 **$0.014421**。缺失用量时保留该次预留。
+- 上轮 40 次平均输入按两组分别为 160.4、607.2 估算，含探针按约 15,500 输入计。假设 40 个回答平均 300–600 输出，探针约 5 输出，预计 **$0.0036–$0.0058**。上轮 40 次共 207 秒，等速折算 41 次约 **212 秒（3.5 分钟）**。路由和输出长度变化可能导致超时。
+- 单次 30 秒，全局 300 秒，外部 `timeout -k 10 300s` 到时终止，10 秒后强杀。软件上限 **$0.50**。执行前须核对固定路由的价格并设置服务商侧独立密钥或账户限额 **≤ $0.50**。价格、预算或时间不符即停止，重新申请授权。
 
----
+## 四、需主人明确批准的单次执行范围
 
-## 四、正式运行前主人确认项与隔离执行命令示例
+批准上列 41 次上限及第二节私有摘要范围后，先完成全量离线预检。首次外发仅含通用系统提示与 `Reply with the single word OK.`。探针需 HTTP 成功、无 API 错误、正常 stop、可见非空文本、无工具调用或拒答，且推理计数为 0 或缺失、无推理输出。通用参数无法保证服务商执行。探针不通过时，私有请求为 0。
 
-> [!WARNING]
-> **软件侧估算 ≠ 服务商硬限额**：`run_eval.mjs` 的保守费用预留与全局超时仅为客户端安全网。正式 `--live` 前，建议主人确认以下两项外部硬防线：
+后续任一回答无效即停止，余项标记 `not_requested`，仅保留私密诊断。禁止重试、换参数或混合旧包。只有 40/40 有效回答且 20/20 完整配对才交付。解盲前仅公布总体有效数，事实正确性由独立盲评判断。
 
-1. **服务商侧硬限额（OpenRouter）**：
-   - **推荐方案**：在 OpenRouter 控制台创建一个专用于本次 Step 2 评测的临时 API Key，并设置 **Key Credit Limit = `$0.50`**（运行结束后立即吊销）。
-   - **替代硬控（如暂不便建独立 Key）**：确认当前账户剩余可用额度可控，同时强制包裹 `timeout -k 10 300s`、保留 `tasks.json` 中 `max_total_cost_usd = 0.50` 与 `max_total_tokens_budget = 120000`（保守上界整数微美元预留），并在运行后核对 OpenRouter 账单明细。
-2. **外部独立冻结目录与独立评委只读挂载示例**：
+每次自动生成全新 `run_id = run-<毫秒时间戳>-<六位随机数>`，以新审计文件中的实际值为准。新目录使用 `step2-ac-rerun-2026-12-12-XXXXXX` 随机后缀，原冻结目录保持不变。以下命令仅限重新授权后执行。
 
 ```bash
-# 1) 创建物理隔离目录（评分人目录只读共享，私密审计目录 0700 仅操作员可见）
+set -eu
+umask 077
 export TIKTOKEN_CACHE_DIR="$HOME/.cache/tiktoken"
-mkdir -p /srv/eval/step2-ac/grader_pack /srv/eval/step2-ac/private_audit /srv/eval/step2-ac/frozen
-chmod 0700 /srv/eval/step2-ac/private_audit
-
-# 2) 包裹外部 OS 硬超时运行严格 2 组 A/C（需主人明确授权后执行）
-timeout -k 10 300s node benchmarks/memory-ab-eval/run_eval.mjs \
-  --live --allow-private-outbound \
-  --grader-dir /srv/eval/step2-ac/grader_pack \
-  --private-dir /srv/eval/step2-ac/private_audit \
-  --model deepseek/deepseek-v4-flash
-
-# 3) 立即在独立不可变目录冻结 pack_manifest_sha256（评分前锁定）
-sha256sum /srv/eval/step2-ac/grader_pack/pack_manifest.json > /srv/eval/step2-ac/frozen/manifest.sha256
-
-# 4) 仅将 grader_pack 以只读方式挂载给独立评委（示例：bubblewrap 只读视图）
-bwrap --ro-bind /srv/eval/step2-ac/grader_pack /grader_pack ...
-
-# 5) 评委完成盲评、提交 locked=true 的 blind_scores.json 并冻结 grades_sha256 后，执行硬锁解盲
-node benchmarks/memory-ab-eval/unblind.mjs \
-  --bundle /srv/eval/step2-ac/grader_pack/blind_bundle.json \
-  --key /srv/eval/step2-ac/private_audit/blind_key.json \
-  --telemetry /srv/eval/step2-ac/private_audit/telemetry_meta.json \
-  --private-dir /srv/eval/step2-ac/private_audit \
-  --frozen-digest-file /srv/eval/step2-ac/frozen/frozen_digest.json \
-  --scores /srv/eval/step2-ac/blind_scores.json \
-  --out /srv/eval/step2-ac/private_audit/unblinded_report.json
+run_dir=$(mktemp -d "$HOME/.cache/cortex-md-eval/step2-ac-rerun-2026-12-12-XXXXXX")
+CORTEX_MD_LLM_URL=https://openrouter.ai/api/v1 timeout -k 10 300s \
+  node benchmarks/memory-ab-eval/run_eval.mjs --live --allow-private-outbound \
+  --out "$run_dir" --model deepseek/deepseek-v4-flash
+sha256sum "$run_dir/grader_pack/pack_manifest.json"
 ```
+
+独立保管人须在评分前将清单摘要和新 run_id 冻结到外部不可变存储，仅向评委只读共享新 grader_pack。评分锁定后独立冻结 grades_sha256，再按 [README](../memory-ab-eval/README.md) 使用外部摘要解盲。不得向评委提供 private_audit。
