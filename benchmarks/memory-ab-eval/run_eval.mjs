@@ -293,8 +293,13 @@ export function assertWithinDeadline(budgetState, stage = "pipeline") {
 }
 
 export function getModelPricing(model, guardrails = {}) {
+  const builtinRef = {
+    "deepseek/deepseek-v4-flash": { input_usd: 0.09, output_usd: 0.18 },
+    "deepseek/deepseek-v4.1-flash": { input_usd: 0.05, output_usd: 0.48 },
+  };
   const map = guardrails.model_pricing_per_1m || {};
   if (model && map[model]) return map[model];
+  if (model && builtinRef[model]) return builtinRef[model];
   return guardrails.default_model_pricing_per_1m || { input_usd: 0.15, output_usd: 0.6 };
 }
 
@@ -1042,10 +1047,11 @@ export function shuffleArmsForTask(armKeys) {
   return mapping;
 }
 
-export function buildBlindBundle(entries, { generatedAt, pilotNotice, armLabels, packType = "strict_paired_ac" }) {
+export function buildBlindBundle(entries, { runId, generatedAt, pilotNotice, armLabels, packType = "strict_paired_ac" }) {
   const labels = armLabels || Object.keys(entries[0]?.candidates || { X: "", Y: "" });
   return {
-    bundle_version: "2.3.0",
+    bundle_version: "2.4.0",
+    run_id: runId || null,
     pack_type: packType,
     generated_at: generatedAt,
     pilot_notice: pilotNotice,
@@ -1108,7 +1114,8 @@ export function writeSeparatedArtifacts({
     }
 
     const manifestObj = {
-      manifest_version: "1.0.0",
+      manifest_version: "1.1.0",
+      run_id: blindBundle.run_id || null,
       generated_at: blindBundle.generated_at,
       pack_type: blindBundle.pack_type,
       files: manifestFiles,
@@ -1509,7 +1516,9 @@ export async function runBenchmarkPipeline({
     }
 
     const generatedAt = new Date().toISOString();
+    const runId = `run-${Date.now()}-${randomInt(100000, 999999)}`;
     const acSummary = {
+      run_id: runId,
       generated_at: generatedAt,
       mode,
       offline_only: mode === "dry-run" && !allowOvOutbound && embedMode === "local",
@@ -1543,10 +1552,10 @@ export async function runBenchmarkPipeline({
       summary: acSummary,
       blindBundle:
         mode === "live"
-          ? buildBlindBundle(acBlindEntries, { generatedAt, pilotNotice: suite.pilot_notice, armLabels: acLabels, packType: "strict_paired_ac" })
+          ? buildBlindBundle(acBlindEntries, { runId, generatedAt, pilotNotice: suite.pilot_notice, armLabels: acLabels, packType: "strict_paired_ac" })
           : null,
-      blindKey: mode === "live" ? { generated_at: generatedAt, pack_type: "strict_paired_ac", arm_labels: acLabels, keys: acBlindKeys } : null,
-      telemetryMeta: mode === "live" ? { generated_at: generatedAt, pack_type: "strict_paired_ac", model, tasks: acTelemetry } : null,
+      blindKey: mode === "live" ? { run_id: runId, generated_at: generatedAt, pack_type: "strict_paired_ac", arm_labels: acLabels, keys: acBlindKeys } : null,
+      telemetryMeta: mode === "live" ? { run_id: runId, generated_at: generatedAt, pack_type: "strict_paired_ac", model, tasks: acTelemetry } : null,
     });
 
     // Separate Arm B observation directory tree (never touches A/C grader_pack or private_audit)
@@ -1554,6 +1563,7 @@ export async function runBenchmarkPipeline({
     if (runArmB) {
       const bRoot = join(outDir, "arm_b_observation");
       const bSummary = {
+        run_id: runId,
         generated_at: generatedAt,
         mode,
         pack_type: "non_strict_ov_observation",
@@ -1570,10 +1580,10 @@ export async function runBenchmarkPipeline({
         summary: bSummary,
         blindBundle:
           mode === "live"
-            ? buildBlindBundle(bBlindEntries, { generatedAt, pilotNotice: suite.pilot_notice, armLabels: ["X"], packType: "non_strict_ov_observation" })
+            ? buildBlindBundle(bBlindEntries, { runId, generatedAt, pilotNotice: suite.pilot_notice, armLabels: ["X"], packType: "non_strict_ov_observation" })
             : null,
-        blindKey: mode === "live" ? { generated_at: generatedAt, pack_type: "non_strict_ov_observation", arm_labels: ["X"], keys: bBlindKeys } : null,
-        telemetryMeta: mode === "live" ? { generated_at: generatedAt, pack_type: "non_strict_ov_observation", model, tasks: bTelemetry } : null,
+        blindKey: mode === "live" ? { run_id: runId, generated_at: generatedAt, pack_type: "non_strict_ov_observation", arm_labels: ["X"], keys: bBlindKeys } : null,
+        telemetryMeta: mode === "live" ? { run_id: runId, generated_at: generatedAt, pack_type: "non_strict_ov_observation", model, tasks: bTelemetry } : null,
       });
     }
 

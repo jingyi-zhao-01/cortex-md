@@ -628,3 +628,237 @@ test("Same-candidate production Hook parity and bilingual anchor proxy", async (
   assert.equal(evaluateAnchorSupport(anchorTask, "cortex-md is a private repo").overall, "full");
   assert.equal(evaluateAnchorSupport(anchorTask, "cortex-md 为私有仓库").overall, "full");
 });
+
+// ---------------------------------------------------------------------------
+// 7. Integration: Last-Task Pre-Flight Failure & OV Failure -> 0 Requests to Real Local Mock Server
+// ---------------------------------------------------------------------------
+
+test("Integration: last-task Phase-1 pre-flight failure and Arm B retrieval failure both send 0 requests to local mock LLM server", async () => {
+  const repoDir = makeTempGitMemoryRepo();
+  const outDir = mkdtempSync(join(tmpdir(), "cortex-ab-int-"));
+  let serverRequests = 0;
+  const server = createServer((_req, res) => {
+    serverRequests += 1;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end("{}");
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+
+  try {
+    writeFileSync(
+      join(repoDir, "domains", "demo", "entities", "alpha.md"),
+      '---\ndomain: demo\ncategory: entity\ntitle: "Alpha"\nl0: "Alpha port 8080"\ncreated_at: "2026-12-10T09:00:00Z"\nupdated_at: "2026-12-10T09:00:00Z"\n---\n\n## Overview\n- Alpha port 8080\n',
+      "utf-8",
+    );
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "doc"], {
+      GIT_AUTHOR_DATE: "2026-12-10T10:00:00Z",
+      GIT_COMMITTER_DATE: "2026-12-10T10:00:00Z",
+    });
+
+    const tasks = [
+      { id: "t1", category: "cross_session_reuse", memory_needed: true, as_of_ts: "2026-12-11T00:00:00Z", fixed_domain: "demo", ov_peer_id: "demo", prompt: "Alpha 1", rubric_anchors: [], forbidden_future_facts: [], forbidden_post_task_keywords: [] },
+      { id: "t2", category: "cross_session_reuse", memory_needed: true, as_of_ts: "2026-12-11T00:00:00Z", fixed_domain: "demo", ov_peer_id: "demo", prompt: "Alpha 2", rubric_anchors: [], forbidden_future_facts: [], forbidden_post_task_keywords: [] },
+      { id: "t3", category: "cross_session_reuse", memory_needed: true, as_of_ts: "2026-12-11T00:00:00Z", fixed_domain: "demo", ov_peer_id: "demo", prompt: "Alpha 3", rubric_anchors: [], forbidden_future_facts: [], forbidden_post_task_keywords: [] },
+    ];
+    const suite = makeMinimalSuite(tasks);
+    const port = server.address().port;
+    const baseUrl = `http://127.0.0.1:${port}/v1`;
+
+    // (a) Tasks t1 & t2 pass Phase 1, LAST task t3 fails Phase 1 -> 0 requests hit real mock HTTP server!
+    await assert.rejects(
+      () =>
+        runBenchmarkPipeline({
+          suite,
+          tasks,
+          mode: "live",
+          outDir,
+          allowPrivateOutbound: true,
+          repoDir,
+          llmApiKey: "mock",
+          llmBaseUrl: baseUrl,
+          allowInsecureLocalhostForTest: true,
+          armCRunner: async ({ task }) =>
+            task.id === "t3"
+              ? { ok: false, error: "last task retrieval failed", leak_hits: [], formatted_context: "" }
+              : { ok: true, error: null, latency_ms: 5, hits: 1, injected_tokens: 10, leak_hits: [], formatted_context: "ok" },
+        }),
+      /PHASE1_PREFLIGHT_FAILED.*t3/,
+    );
+    assert.equal(serverRequests, 0);
+
+    // (b) Arm B retrieval fails -> aborts in Phase 1, NEVER sends empty context to mock HTTP server!
+    await assert.rejects(
+      () =>
+        runBenchmarkPipeline({
+          suite,
+          tasks,
+          mode: "live",
+          outDir,
+          allowPrivateOutbound: true,
+          allowOvOutbound: true,
+          repoDir,
+          llmApiKey: "mock",
+          llmBaseUrl: baseUrl,
+          allowInsecureLocalhostForTest: true,
+          armBRunner: async () => ({ ok: false, error: "OV 503 unavailable", leak_hits: [], formatted_context: "" }),
+        }),
+      /PHASE1_PREFLIGHT_FAILED.*Arm B/,
+    );
+    assert.equal(serverRequests, 0);
+  } finally {
+    await new Promise((r) => server.close(r));
+    rmSync(outDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 8. External Immutable Frozen Digest & Key/Telemetry Binding Enforcement
+// ---------------------------------------------------------------------------
+
+test("External frozen digest rejects same-file forged grades_sha256 (0 key reads) and rejects mismatched key/telemetry bindings", async () => {
+  const repoDir = makeTempGitMemoryRepo();
+  const outDir = mkdtempSync(join(tmpdir(), "cortex-ab-extlock-"));
+  const mockFetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      choices: [{ message: { content: "Answer" } }],
+      usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 },
+    }),
+  });
+
+  try {
+    writeFileSync(
+      join(repoDir, "domains", "demo", "entities", "alpha.md"),
+      '---\ndomain: demo\ncategory: entity\ntitle: "Alpha"\nl0: "Alpha port 8080"\ncreated_at: "2026-12-10T09:00:00Z"\nupdated_at: "2026-12-10T09:00:00Z"\n---\n\n## Overview\n- Alpha port 8080\n',
+      "utf-8",
+    );
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "doc"], {
+      GIT_AUTHOR_DATE: "2026-12-10T10:00:00Z",
+      GIT_COMMITTER_DATE: "2026-12-10T10:00:00Z",
+    });
+
+    const tasks = [
+      { id: "cs-01", category: "cross_session_reuse", memory_needed: true, as_of_ts: "2026-12-11T00:00:00Z", fixed_domain: "demo", ov_peer_id: "demo", prompt: "Alpha", rubric_anchors: [], forbidden_future_facts: [], forbidden_post_task_keywords: [] },
+    ];
+    const suite = makeMinimalSuite(tasks);
+    const { summary, files } = await runBenchmarkPipeline({
+      suite,
+      tasks,
+      mode: "live",
+      outDir,
+      allowPrivateOutbound: true,
+      repoDir,
+      llmApiKey: "mock",
+      fetchImpl: mockFetch,
+    });
+
+    const origScoresMap = {
+      "cs-01": {
+        X: { correctness: 3, constraints: 3, evidence: 2, misdirection: 0 },
+        Y: { correctness: 1, constraints: 1, evidence: 0, misdirection: 0 },
+      },
+    };
+    const origGradesSha = computeGradesSha256(origScoresMap);
+
+    // External immutable frozen digest file (held outside grader_pack/)
+    const frozenDigestPath = join(outDir, "external_frozen_digest.json");
+    writeFileSync(
+      frozenDigestPath,
+      JSON.stringify({
+        run_id: summary.run_id,
+        pack_manifest_sha256: files.packManifestSha256,
+        grades_sha256: origGradesSha,
+      }),
+    );
+
+    // Attack A: Attacker edits scores AND recomputes grades_sha256 in the same blind_scores.json!
+    const forgedScoresMap = {
+      "cs-01": {
+        X: { correctness: 0, constraints: 0, evidence: 0, misdirection: 0 },
+        Y: { correctness: 3, constraints: 3, evidence: 2, misdirection: 0 },
+      },
+    };
+    const forgedScoresPath = join(outDir, "forged_scores.json");
+    writeFileSync(
+      forgedScoresPath,
+      JSON.stringify({
+        reviewer: "tech-lead",
+        scored_at: "2026-12-12T12:00:00Z",
+        locked: true,
+        pack_manifest_sha256: files.packManifestSha256,
+        blind_bundle_sha256: files.bundleSha256,
+        grades_sha256: computeGradesSha256(forgedScoresMap),
+        scores: forgedScoresMap,
+      }),
+    );
+
+    let keyReads = 0;
+    const trackedRead = (p, enc) => {
+      if (String(p).includes("blind_key.json")) keyReads += 1;
+      return readFileSync(p, enc);
+    };
+
+    assert.throws(
+      () =>
+        unblindFromFiles({
+          bundlePath: files.bundlePath,
+          scoresPath: forgedScoresPath,
+          keyPath: files.keyPath,
+          telemetryPath: files.telemetryPath,
+          privateDir: files.privateDir,
+          frozenDigestFile: frozenDigestPath,
+          readFileFn: trackedRead,
+        }),
+      /UNBLIND_LOCKED.*external frozen grades_sha256 mismatch/,
+    );
+    assert.equal(keyReads, 0);
+
+    // Attack B: Valid scores, but blind_key.json has a mismatched run_id -> rejected!
+    const validScoresPath = join(outDir, "valid_scores.json");
+    writeFileSync(
+      validScoresPath,
+      JSON.stringify({
+        reviewer: "tech-lead",
+        scored_at: "2026-12-12T12:00:00Z",
+        locked: true,
+        pack_manifest_sha256: files.packManifestSha256,
+        blind_bundle_sha256: files.bundleSha256,
+        grades_sha256: origGradesSha,
+        scores: origScoresMap,
+      }),
+    );
+    const badKeyPath = join(files.privateDir, "mismatched_blind_key.json");
+    const realKey = JSON.parse(readFileSync(files.keyPath, "utf-8"));
+    writeFileSync(badKeyPath, JSON.stringify({ ...realKey, run_id: "run-wrong-999" }));
+    assert.throws(
+      () =>
+        unblindFromFiles({
+          bundlePath: files.bundlePath,
+          scoresPath: validScoresPath,
+          keyPath: badKeyPath,
+          telemetryPath: files.telemetryPath,
+          privateDir: files.privateDir,
+          frozenDigestFile: frozenDigestPath,
+        }),
+      /UNBLIND_BINDING_MISMATCH.*run_id/,
+    );
+
+    // Valid scores + valid external frozen digest + bound key/telemetry -> succeeds!
+    const okReport = unblindFromFiles({
+      bundlePath: files.bundlePath,
+      scoresPath: validScoresPath,
+      keyPath: files.keyPath,
+      telemetryPath: files.telemetryPath,
+      privateDir: files.privateDir,
+      frozenDigestFile: frozenDigestPath,
+    });
+    assert.equal(okReport.arm_count, 2);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});

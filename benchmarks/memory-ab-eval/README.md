@@ -12,7 +12,7 @@
 - `rubric.md` — Two-stage blind grading protocol and SHA-256-bound `blind_scores.json` schema (`locked: true` + `blind_bundle_sha256`).
 - `run_eval.mjs` — Strict two-phase runner (Phase 1 100% pre-flight across all tasks -> Phase 2 guarded LLM calls), per-task isolated SQLite copy (zero exposure write-back), dynamic `2-arm (X/Y)` & `3-arm (X/Y/Z)` anonymization, and physical `grader_pack/` vs `private_audit/` (`0600`) output separation.
 - `unblind.mjs` — SHA-256-bound hard-locked unblinder; verifies `locked: true`, `blind_bundle_sha256`, completeness, and key path confinement BEFORE reading `blind_key.json`.
-- `test_eval_harness.mjs` — 100% offline mock unit tests (`7` suites covering 4-class leak attacks, forward/reverse order invariance, 2-arm end-to-end lock/tamper checks, 4-path zero-outbound proofs, HTTP 302 redirect rejection, cost reservation, global deadline, and production Hook parity).
+- `test_eval_harness.mjs` — 100% offline mock unit & integration tests (**`8` suites**: offline `tiktoken` SHA-256 pre-check, 4-class leak attacks, enhanced 6-recall forward/reverse order invariance, real local HTTP mock server E2E with Arm B isolation and 1-byte `rubric.md` tamper lock, unified global deadline + conservative micro-USD cost bound + 302 redirect rejection, production Hook parity, integration last-task/OV-failure 0-request proofs, and external immutable frozen digest + `run_id`/manifest binding checks).
 - `test_routing_drift.mjs` — Standalone **synthetic** CWD routing-drift probe matrix.
 
 ## Usage
@@ -31,17 +31,19 @@ node benchmarks/memory-ab-eval/run_eval.mjs --dry-run
 node benchmarks/memory-ab-eval/test_routing_drift.mjs
 
 # 4. Run live strict 2-arm A/C ONLY after reviewer sign-off + owner outbound authorization
-#    (In formal blind runs, separate --grader-dir and --private-dir by OS account/permissions)
-node benchmarks/memory-ab-eval/run_eval.mjs --live --allow-private-outbound \
+#    Wrap with external hard timeout (`timeout -k 10 300s`) and enforce OpenRouter API key cap <= $0.50!
+#    (Software cost reservation is an estimate only, NOT a provider hard limit.)
+timeout -k 10 300s node benchmarks/memory-ab-eval/run_eval.mjs --live --allow-private-outbound \
   --grader-dir /path/to/grader_pack --private-dir /path/to/private_audit \
   --model deepseek/deepseek-v4-flash
 
-# 5. Stage 2 full-pack manifest + grades_sha256 hard-locked unblinding
+# 5. Stage 2 full-pack manifest + external frozen digest hard-locked unblinding
 node benchmarks/memory-ab-eval/unblind.mjs \
   --bundle /path/to/grader_pack/blind_bundle.json \
   --key /path/to/private_audit/blind_key.json \
   --telemetry /path/to/private_audit/telemetry_meta.json \
   --private-dir /path/to/private_audit \
+  --frozen-digest-file /path/to/immutable_frozen_digest.json \
   --scores /path/to/blind_scores.json \
   --out /path/to/private_audit/unblinded_report.json
 ```

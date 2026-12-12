@@ -325,6 +325,9 @@ export function unblindFromFiles({
   keyPath,
   telemetryPath,
   privateDir = null,
+  expectedManifestSha256 = null,
+  expectedGradesSha256 = null,
+  frozenDigestFile = null,
   readFileFn = readFileSync,
 }) {
   if (!existsSync(bundlePath)) throw new Error(`Missing blind_bundle.json: ${bundlePath}`);
@@ -333,12 +336,39 @@ export function unblindFromFiles({
   const effectivePrivateDir = privateDir || dirname(telemetryPath);
   assertPathInsideDir(keyPath, effectivePrivateDir);
 
+  // Load external immutable frozen digest record if provided
+  let extManifestSha = expectedManifestSha256 || null;
+  let extGradesSha = expectedGradesSha256 || null;
+  let extRunId = null;
+  if (frozenDigestFile) {
+    if (!existsSync(frozenDigestFile)) {
+      throw new Error(`UNBLIND_LOCKED: frozen digest file does not exist: ${frozenDigestFile}`);
+    }
+    const frozen = JSON.parse(readFileFn(frozenDigestFile, "utf-8"));
+    if (frozen.pack_manifest_sha256) extManifestSha = extManifestSha || frozen.pack_manifest_sha256;
+    if (frozen.grades_sha256) extGradesSha = extGradesSha || frozen.grades_sha256;
+    if (frozen.run_id) extRunId = frozen.run_id;
+  }
+
   // 1. Verify EVERY file in grader_pack/ via pack_manifest.json (catches rubric.md or bundle tampering!)
   const graderDir = dirname(bundlePath);
-  const { packManifestSha256, bundleSha256 } = verifyGraderPackManifest({ graderDir, readFileFn });
+  const { packManifestSha256, bundleSha256, manifest } = verifyGraderPackManifest({ graderDir, readFileFn });
+
+  if (extManifestSha && packManifestSha256 !== extManifestSha) {
+    throw new Error(
+      `UNBLIND_LOCKED: external frozen pack_manifest_sha256 mismatch (actual="${packManifestSha256}" != expected="${extManifestSha}")`,
+    );
+  }
 
   const bundle = JSON.parse(readFileFn(bundlePath, "utf-8"));
   const scoresDoc = JSON.parse(readFileFn(scoresPath, "utf-8"));
+
+  if (extRunId && bundle.run_id && bundle.run_id !== extRunId) {
+    throw new Error(`UNBLIND_LOCKED: bundle run_id="${bundle.run_id}" != external frozen run_id="${extRunId}"`);
+  }
+  if (manifest.run_id && bundle.run_id && manifest.run_id !== bundle.run_id) {
+    throw new Error(`UNBLIND_LOCKED: manifest run_id="${manifest.run_id}" != bundle run_id="${bundle.run_id}"`);
+  }
 
   // 2. Verify locked + manifest digest + bundle digest + immutable grades_sha256 BEFORE reading blind_key.json!
   const check = validateBlindScores(bundle, scoresDoc, {
@@ -349,9 +379,38 @@ export function unblindFromFiles({
     throw new Error(`UNBLIND_LOCKED: refusing to read blind_key.json:\n- ${check.errors.join("\n- ")}`);
   }
 
-  // 3. ONLY reached after all integrity & lock checks pass
+  // Verify external frozen grades_sha256 (prevents same-file score + hash forgery!)
+  if (extGradesSha && scoresDoc.grades_sha256 !== extGradesSha) {
+    throw new Error(
+      `UNBLIND_LOCKED: external frozen grades_sha256 mismatch (scores="${scoresDoc.grades_sha256}" != expected="${extGradesSha}")`,
+    );
+  }
+
+  // 3. ONLY reached after all external & pack integrity checks pass
   const keyDoc = JSON.parse(readFileFn(keyPath, "utf-8"));
   const telemetryDoc = JSON.parse(readFileFn(telemetryPath, "utf-8"));
+
+  // 4. Verify blind_key.json & telemetry_meta.json are strictly bound to THIS pack's manifest & run_id
+  if (keyDoc.pack_manifest_sha256 && keyDoc.pack_manifest_sha256 !== packManifestSha256) {
+    throw new Error(
+      `UNBLIND_BINDING_MISMATCH: blind_key.json pack_manifest_sha256="${keyDoc.pack_manifest_sha256}" != pack="${packManifestSha256}"`,
+    );
+  }
+  if (telemetryDoc.pack_manifest_sha256 && telemetryDoc.pack_manifest_sha256 !== packManifestSha256) {
+    throw new Error(
+      `UNBLIND_BINDING_MISMATCH: telemetry_meta.json pack_manifest_sha256="${telemetryDoc.pack_manifest_sha256}" != pack="${packManifestSha256}"`,
+    );
+  }
+  if (bundle.run_id) {
+    if (keyDoc.run_id !== bundle.run_id) {
+      throw new Error(`UNBLIND_BINDING_MISMATCH: blind_key.json run_id="${keyDoc.run_id}" != bundle="${bundle.run_id}"`);
+    }
+    if (telemetryDoc.run_id !== bundle.run_id) {
+      throw new Error(
+        `UNBLIND_BINDING_MISMATCH: telemetry_meta.json run_id="${telemetryDoc.run_id}" != bundle="${bundle.run_id}"`,
+      );
+    }
+  }
 
   return mergeUnblinded({
     bundle,
@@ -371,6 +430,9 @@ function parseArgs(argv) {
     else if (argv[i] === "--telemetry") args.telemetry = resolve(argv[++i]);
     else if (argv[i] === "--scores") args.scores = resolve(argv[++i]);
     else if (argv[i] === "--private-dir") args.privateDir = resolve(argv[++i]);
+    else if (argv[i] === "--expected-manifest-sha256") args.expectedManifestSha256 = argv[++i];
+    else if (argv[i] === "--expected-grades-sha256") args.expectedGradesSha256 = argv[++i];
+    else if (argv[i] === "--frozen-digest-file") args.frozenDigestFile = resolve(argv[++i]);
     else if (argv[i] === "--out") args.out = resolve(argv[++i]);
   }
   return args;
@@ -382,7 +444,7 @@ if (isMain) {
   for (const req of ["bundle", "key", "telemetry", "scores", "out"]) {
     if (!args[req]) {
       console.error(
-        "Usage: node unblind.mjs --bundle <f> --key <f> --telemetry <f> --scores <f> [--private-dir <d>] --out <f>",
+        "Usage: node unblind.mjs --bundle <f> --key <f> --telemetry <f> --scores <f> [--private-dir <d>] [--frozen-digest-file <f>] [--expected-manifest-sha256 <hex>] [--expected-grades-sha256 <hex>] --out <f>",
       );
       process.exit(2);
     }
@@ -393,6 +455,9 @@ if (isMain) {
     keyPath: args.key,
     telemetryPath: args.telemetry,
     privateDir: args.privateDir || null,
+    expectedManifestSha256: args.expectedManifestSha256 || null,
+    expectedGradesSha256: args.expectedGradesSha256 || null,
+    frozenDigestFile: args.frozenDigestFile || null,
   });
   writeFileSync(args.out, JSON.stringify(report, null, 2) + "\n", "utf-8");
   console.log(

@@ -23,10 +23,17 @@
     "total_run_timeout_ms": 300000,
     "max_total_tokens_budget": 120000,
     "max_total_cost_usd": 0.50,
+    "pricing_verified_at": "2026-12-12",
+    "pricing_source": "https://openrouter.ai/api/v1/models (public read-only)",
+    "hard_limit_disclaimer": "Software cost reservation is an estimate only, NOT a provider hard cap. Formal runs MUST wrap execution with external `timeout -k 10 300s` and enforce an OpenRouter API key/account spend limit <= $0.50.",
     "model_pricing_per_1m": {
       "deepseek/deepseek-v4-flash": {
-        "input_usd": 0.15,
-        "output_usd": 0.60
+        "input_usd": 0.09,
+        "output_usd": 0.18
+      },
+      "deepseek/deepseek-v4.1-flash": {
+        "input_usd": 0.05,
+        "output_usd": 0.48
       }
     },
     "default_model_pricing_per_1m": {
