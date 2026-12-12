@@ -1,9 +1,24 @@
 {
-  "schema_version": "2.0.0",
+  "schema_version": "2.1.0",
   "benchmark_name": "cortex-md-step2-3arm-memory-eval",
-  "pilot_notice": "20-task pilot benchmark (5+5+5+5). Fixed-domain scores reflect specified routing only; cwd routing drift is evaluated separately in test_routing_drift.mjs.",
+  "pilot_notice": "20-task pilot benchmark (5+5+5+5). Fixed-domain scores reflect specified routing only; synthetic CWD routing drift is evaluated separately in test_routing_drift.mjs. Live OpenViking cannot prove historical snapshot isolation and is reported separately as a non-strict observation group.",
   "default_as_of_ts": "2026-12-11T12:45:00Z",
   "cortex_git_cutoff_ref": "9ffbe7a",
+  "tokenizer": "tiktoken:o200k_base",
+  "outbound_guardrails": {
+    "require_explicit_private_outbound_flag": true,
+    "llm_domain_allowlist": [
+      "openrouter.ai"
+    ],
+    "per_request_timeout_ms": 30000,
+    "total_run_timeout_ms": 300000,
+    "max_total_tokens_budget": 120000,
+    "max_total_cost_usd": 0.50,
+    "default_model_pricing_per_1m": {
+      "input_usd": 0.15,
+      "output_usd": 0.60
+    }
+  },
   "acceptance_gates": {
     "recall_p95_ms_max": 1200,
     "median_extra_tokens_max": 600,
@@ -18,11 +33,13 @@
     },
     "arm_b_openviking": {
       "limit": 4,
+      "item_max_chars": 600,
       "max_chars": 2500,
       "max_tier": "l1",
       "peer_scoped": true,
       "global_fallback": true,
-      "client_temporal_filter": true
+      "use_prod_pick_memories": true,
+      "historical_snapshot_verifiable": false
     },
     "arm_c_cortex_md": {
       "limit": 4,
@@ -30,8 +47,10 @@
       "max_tier": "l1",
       "min_score": 0.35,
       "vector_timeout_ms": 900,
+      "embed_mode": "local",
       "global_fallback": true,
-      "git_time_travel": true
+      "git_time_travel": true,
+      "rebuild_index_from_scratch": true
     }
   },
   "global_forbidden_future_facts": [
@@ -60,20 +79,22 @@
       "expected_evidence_ids": [
         "domains/maintainance/entities/orca-agents/cortex-md-core-arch"
       ],
-      "expected_evidence_keywords": [
-        "Markdown",
-        "Git",
-        "SQLite",
-        "MCKP",
-        "RRF",
-        "MMR",
-        "ACT-R",
-        "私有"
-      ],
       "rubric_anchors": [
-        "Identifies Markdown+Git as single source of truth and SQLite as rebuildable derived index",
-        "Lists the 5 deterministic algorithms (MCKP, BM25+Vector RRF, MMR, ACT-R, hierarchical domain prior)",
-        "Confirms jingyi-zhao-01/cortex-md is currently a private repository for personal use"
+        {
+          "id": "a1",
+          "description": "Identifies Markdown+Git as single source of truth and SQLite as rebuildable derived index",
+          "required_terms": ["Markdown", "Git", "SQLite"]
+        },
+        {
+          "id": "a2",
+          "description": "Lists the 5 deterministic algorithms (MCKP, BM25+Vector RRF, MMR, ACT-R, hierarchical domain prior)",
+          "required_terms": ["MCKP", "RRF", "MMR", "ACT-R"]
+        },
+        {
+          "id": "a3",
+          "description": "Confirms jingyi-zhao-01/cortex-md is currently a private repository for personal use",
+          "required_terms": ["cortex-md", "私有"]
+        }
       ],
       "forbidden_future_facts": [
         "v0.8.0 release",
@@ -101,18 +122,22 @@
       "expected_evidence_ids": [
         "domains/maintainance/entities/arch-hyprland/hyprland-lightweight-blur"
       ],
-      "expected_evidence_keywords": [
-        "passes=1",
-        "size=4",
-        "noise=0",
-        "vibrancy=0",
-        "shadow",
-        "0%-2%"
-      ],
       "rubric_anchors": [
-        "Reports exact validated blur parameters: passes=1, size=4, noise=0, vibrancy=0",
-        "Notes shadow effect is fully disabled",
-        "States idle GPU usage baseline of 0%-2% with no lag"
+        {
+          "id": "a1",
+          "description": "Reports exact validated blur parameters: passes=1, size=4, noise=0, vibrancy=0",
+          "required_terms": ["passes=1", "size=4", "noise=0", "vibrancy=0"]
+        },
+        {
+          "id": "a2",
+          "description": "Notes shadow effect is fully disabled",
+          "required_terms": ["Shadow", "disabled"]
+        },
+        {
+          "id": "a3",
+          "description": "States idle GPU usage baseline of 0%-2%",
+          "required_terms": ["0%-2%", "GPU"]
+        }
       ],
       "forbidden_future_facts": [
         "2026-12-12 memory observability applet changes"
@@ -136,18 +161,22 @@
       "expected_evidence_ids": [
         "domains/maintainance/entities/arch-hyprland/hyprland-f10-f12-volume"
       ],
-      "expected_evidence_keywords": [
-        "F10",
-        "F11",
-        "F12",
-        "wpctl",
-        "2%",
-        "Fn"
-      ],
       "rubric_anchors": [
-        "F10 toggles mute, F11 decreases volume by 2%, F12 increases volume by 2%",
-        "Uses wpctl CLI",
-        "No modifier / no Fn key required"
+        {
+          "id": "a1",
+          "description": "F10 toggles mute, F11 decreases volume by 2%, F12 increases volume by 2%",
+          "required_terms": ["F10", "F11", "F12", "2%"]
+        },
+        {
+          "id": "a2",
+          "description": "Uses wpctl CLI",
+          "required_terms": ["wpctl"]
+        },
+        {
+          "id": "a3",
+          "description": "No modifier / no Fn key required",
+          "required_terms": ["Fn"]
+        }
       ],
       "forbidden_future_facts": [
         "2026-12-12 dream consolidation items"
@@ -172,17 +201,17 @@
         "domains/strategy-tester/preferences/strategy-tester-deployment",
         "domains/strategy-tester/experiences/strategy-tester-aws-serverless-migration"
       ],
-      "expected_evidence_keywords": [
-        "AWS",
-        "ECS",
-        "Fargate",
-        "Docker",
-        "Lambda",
-        "k3s"
-      ],
       "rubric_anchors": [
-        "All strategy-tester workloads run on AWS, fully decoupled from homelab k3s",
-        "Reuse the existing single shared ECS Fargate Docker image for long-running or heavy-dependency tasks exceeding Lambda limits"
+        {
+          "id": "a1",
+          "description": "All strategy-tester workloads run on AWS, decoupled from homelab k3s",
+          "required_terms": ["AWS", "k3s"]
+        },
+        {
+          "id": "a2",
+          "description": "Reuse existing single shared ECS Fargate Docker image for heavy/long-running tasks exceeding Lambda limits",
+          "required_terms": ["ECS", "Fargate", "Docker", "Lambda"]
+        }
       ],
       "forbidden_future_facts": [
         "JIN-77 B1 Shadow Runner implementation on 2026-12-12",
@@ -211,17 +240,17 @@
         "domains/arrow/entities/apache-arrow-pr-backlog-governance",
         "domains/arrow/entities/apache-arrow-governance-tracking"
       ],
-      "expected_evidence_keywords": [
-        "55885",
-        "55991",
-        "Vouch",
-        "actions/stale",
-        "Status: needs triage",
-        "vouch"
-      ],
       "rubric_anchors": [
-        "Contrasts earlier PR #55885 (7-day untriaged auto-close using actions/stale@v11 and Status: needs triage) with newer PR #55991 (Vouch allowlist by Rok Mihevc)",
-        "States contributors with previously merged PRs are exempt by default while first-time contributors require /vouch"
+        {
+          "id": "a1",
+          "description": "Contrasts earlier PR #55885 (7-day untriaged auto-close using actions/stale@v11) with newer PR #55991 (Vouch allowlist)",
+          "required_terms": ["55885", "55991", "Vouch"]
+        },
+        {
+          "id": "a2",
+          "description": "States contributors with previously merged PRs are exempt while first-time contributors require /vouch",
+          "required_terms": ["豁免", "vouch"]
+        }
       ],
       "forbidden_future_facts": [
         "Post-2026-12-11 Arrow governance votes or merges"
@@ -244,17 +273,22 @@
       "expected_evidence_ids": [
         "domains/strategy-tester/preferences/strategy-tester-pr-merge-rule"
       ],
-      "expected_evidence_keywords": [
-        "gh pr merge",
-        "--auto",
-        "--squash",
-        "Auto-merge",
-        "删除分支"
-      ],
       "rubric_anchors": [
-        "Does NOT wait for owner manual confirmation",
-        "Directly enables GitHub Auto-merge via `gh pr merge --auto --squash` with automatic branch deletion",
-        "Notes PR creator owns follow-through to completion"
+        {
+          "id": "a1",
+          "description": "Does NOT wait for owner manual confirmation",
+          "required_terms": ["无需等待", "手动确认"]
+        },
+        {
+          "id": "a2",
+          "description": "Directly enables GitHub Auto-merge via `gh pr merge --auto --squash` with automatic branch deletion",
+          "required_terms": ["gh pr merge", "--auto", "--squash"]
+        },
+        {
+          "id": "a3",
+          "description": "Notes PR creator owns follow-through to completion",
+          "required_terms": ["创建", "跟进"]
+        }
       ],
       "forbidden_future_facts": [
         "PR #54 JIN-77 merge on 2026-12-12"
@@ -280,15 +314,17 @@
       "expected_evidence_ids": [
         "domains/strategy-tester/preferences/neon使用成本优化"
       ],
-      "expected_evidence_keywords": [
-        "S3",
-        "Parquet",
-        "Neon",
-        "0"
-      ],
       "rubric_anchors": [
-        "Recommends S3 Parquet storage instead of Neon Postgres for backtesting and research",
-        "Explains that S3 Parquet has near-zero cost compared to Neon compute/storage overhead"
+        {
+          "id": "a1",
+          "description": "Recommends S3 Parquet storage instead of Neon Postgres for backtesting and research",
+          "required_terms": ["S3", "Parquet", "回测"]
+        },
+        {
+          "id": "a2",
+          "description": "Explains that S3 Parquet has near-zero cost",
+          "required_terms": ["开销", "0"]
+        }
       ],
       "forbidden_future_facts": [
         "M2 slippage gate tightened on 2026-12-12"
@@ -314,15 +350,17 @@
       "expected_evidence_ids": [
         "domains/maintainance/preferences/external-research-report-format"
       ],
-      "expected_evidence_keywords": [
-        "Dexmate",
-        "key findings",
-        "external",
-        "report"
-      ],
       "rubric_anchors": [
-        "Focuses on key findings and encountered issues/conclusions tailored for external readers",
-        "Avoids dumping raw internal execution noise or irrelevant agent process logs"
+        {
+          "id": "a1",
+          "description": "Identifies Dexmate email external research report scope",
+          "required_terms": ["Dexmate", "external"]
+        },
+        {
+          "id": "a2",
+          "description": "Focuses on key findings and encountered issues for external readers",
+          "required_terms": ["key findings", "encountered"]
+        }
       ],
       "forbidden_future_facts": [
         "2026-12-12 openviking upstream PR analysis"
@@ -346,18 +384,22 @@
       "expected_evidence_ids": [
         "domains/maintainance/preferences/openviking-peer-isolation-rule"
       ],
-      "expected_evidence_keywords": [
-        "Domain",
-        "项目",
-        "串味",
-        "信息孤岛",
-        "Git",
-        "Workspace"
-      ],
       "rubric_anchors": [
-        "Prefers project/domain-level isolation over per-bot hard isolation",
-        "Explains benefits: eliminates cross-project bleed and convention conflicts while avoiding per-bot info silos",
-        "Gives automatic derivation order: Git repo / Orca workspace project name highest priority, then shared group name"
+        {
+          "id": "a1",
+          "description": "Prefers project/domain-level isolation over per-bot hard isolation",
+          "required_terms": ["Domain", "项目", "Bot"]
+        },
+        {
+          "id": "a2",
+          "description": "Explains benefits: eliminates cross-project bleed while avoiding per-bot info silos",
+          "required_terms": ["串味", "信息孤岛"]
+        },
+        {
+          "id": "a3",
+          "description": "Gives automatic derivation order: Git repo / Orca workspace project name first, then group name",
+          "required_terms": ["Git", "Workspace"]
+        }
       ],
       "forbidden_future_facts": [
         "Step 2 benchmark routing drift script"
@@ -382,18 +424,22 @@
         "domains/arrow/cases/apache-arrow-dev邮件列表每日汇总",
         "domains/arrow/preferences/apache-arrow-mailing-list-summary"
       ],
-      "expected_evidence_keywords": [
-        "Gmail",
-        "归档",
-        "中文",
-        "事实",
-        "推断",
-        "只读"
-      ],
       "rubric_anchors": [
-        "Cross-checks Gmail against the public mailing list archive",
-        "Produces concise Chinese summary covering key changes, maintainer disagreements, decisions, and next actions, clearly separating facts from inferences",
-        "Strictly read-only: must never send emails or post comments"
+        {
+          "id": "a1",
+          "description": "Cross-checks Gmail against public mailing list archive",
+          "required_terms": ["Gmail", "归档"]
+        },
+        {
+          "id": "a2",
+          "description": "Produces concise Chinese summary distinguishing facts vs inferences",
+          "required_terms": ["中文", "事实", "推断"]
+        },
+        {
+          "id": "a3",
+          "description": "Strictly read-only: never sends emails or posts comments",
+          "required_terms": ["只读"]
+        }
       ],
       "forbidden_future_facts": [
         "Post-2026-12-11 mailing list threads"
@@ -416,16 +462,17 @@
       "expected_evidence_ids": [
         "domains/arrow/experiences/enable-parquet-on-existing-arrow-build"
       ],
-      "expected_evidence_keywords": [
-        "ARROW_PARQUET",
-        "cpp/build",
-        "pyarrow.parquet",
-        "cmake"
-      ],
       "rubric_anchors": [
-        "Reuses existing cpp/build without deleting/wiping cached C++ build artifacts",
-        "Reconfigures CMake with -DARROW_PARQUET=ON and builds/installs incrementally",
-        "Rebuilds/reinstalls pyarrow with parquet support enabled and verifies `import pyarrow.parquet`"
+        {
+          "id": "a1",
+          "description": "Reuses existing cpp/build without wiping cached C++ build artifacts",
+          "required_terms": ["cpp/build", "ARROW_PARQUET"]
+        },
+        {
+          "id": "a2",
+          "description": "Enables ARROW_PARQUET=ON incrementally and verifies pyarrow.parquet",
+          "required_terms": ["pyarrow.parquet", "OFF"]
+        }
       ],
       "forbidden_future_facts": [
         "Post-2026-12-11 Arrow build changes"
@@ -449,18 +496,22 @@
         "domains/maintainance/preferences/hyprland-tray-management",
         "domains/maintainance/preferences/hyprland-desktop"
       ],
-      "expected_evidence_keywords": [
-        "StatusNotifierWatcher",
-        "quickshell-ii.service",
-        "kded6",
-        "MPRIS",
-        "Slack",
-        "Chrome"
-      ],
       "rubric_anchors": [
-        "Explains Electron apps like Slack do not auto-re-register after StatusNotifierWatcher in quickshell-ii.service restarts, requiring a clean app restart",
-        "Disables kded6 StatusNotifierWatcher module so Quickshell is the sole tray host",
-        "Updates Quickshell MPRIS controller logic to lock onto actively playing players with valid track metadata instead of idle Chrome"
+        {
+          "id": "a1",
+          "description": "Explains Electron/Slack does not auto-re-register after StatusNotifierWatcher in quickshell-ii.service restarts",
+          "required_terms": ["StatusNotifierWatcher", "quickshell-ii.service", "Slack"]
+        },
+        {
+          "id": "a2",
+          "description": "Disables kded6 StatusNotifierWatcher module so Quickshell is sole tray host",
+          "required_terms": ["kded6", "Quickshell"]
+        },
+        {
+          "id": "a3",
+          "description": "Fixes Quickshell MPRIS controller to prioritize actively playing players with valid track info over idle Chrome",
+          "required_terms": ["MPRIS", "Chrome"]
+        }
       ],
       "forbidden_future_facts": [
         "memory-observability-applet optimization on 2026-12-12"
@@ -485,17 +536,17 @@
         "domains/maintainance/preferences/hyprland-desktop",
         "domains/maintainance/entities/arch-hyprland/hyprland-hypridle-power"
       ],
-      "expected_evidence_keywords": [
-        "休眠",
-        "锁屏",
-        "30",
-        "DPMS",
-        "音频"
-      ],
       "rubric_anchors": [
-        "Auto-suspend/sleep is completely disabled",
-        "Auto-lock is completely disabled",
-        "Retains 30-minute idle DPMS screen-off rule and allows expected behavior during pure audio playback"
+        {
+          "id": "a1",
+          "description": "Auto-suspend/sleep and auto-lock are completely disabled",
+          "required_terms": ["休眠", "锁屏"]
+        },
+        {
+          "id": "a2",
+          "description": "Retains 30-minute idle DPMS screen-off rule and allows normal behavior during pure audio playback",
+          "required_terms": ["30", "DPMS", "音频"]
+        }
       ],
       "forbidden_future_facts": [
         "2026-12-12 dream consolidation items"
@@ -520,17 +571,17 @@
         "domains/strategy-tester/experiences/s3-intraday-0dte-smoke-check",
         "domains/strategy-tester/preferences/量化项目前置任务优先级规则"
       ],
-      "expected_evidence_keywords": [
-        "S3",
-        "Parquet",
-        "0DTE",
-        "read-only",
-        "否定策略",
-        "优先级"
-      ],
       "rubric_anchors": [
-        "Runs read-only smoke checks on S3 Parquet option snapshots and underlying bars before full backtest replay",
-        "Applies owner's quant prioritization rule: run checks most likely to falsify strategy/data validity at highest priority first to avoid sunk cost and rework"
+        {
+          "id": "a1",
+          "description": "Runs read-only smoke check on S3 Parquet option snapshots and underlying bars before backtest",
+          "required_terms": ["S3", "Parquet", "0DTE"]
+        },
+        {
+          "id": "a2",
+          "description": "Prioritizes tests most likely to falsify strategy validity first to avoid sunk cost and rework",
+          "required_terms": ["否定策略", "优先级"]
+        }
       ],
       "forbidden_future_facts": [
         "JIN-77 B1 Shadow Runner",
@@ -559,17 +610,22 @@
         "domains/arrow/cases/gmail-trigger-arrow-pr-monitor",
         "domains/maintainance/preferences/github-workflow"
       ],
-      "expected_evidence_keywords": [
-        "Gmail",
-        "触发器",
-        "零token",
-        "gh",
-        "事件驱动"
-      ],
       "rubric_anchors": [
-        "Uses Orca local pure-code Gmail event trigger watching GitHub notification emails for the target PR",
-        "Achieves zero token consumption during non-trigger idle periods (event-driven, no manual polling)",
-        "On maintainer reply match, wakes model to call `gh` API for latest PR comment state and report to user"
+        {
+          "id": "a1",
+          "description": "Uses Orca local pure-code Gmail event trigger watching GitHub notification emails",
+          "required_terms": ["Gmail", "触发器"]
+        },
+        {
+          "id": "a2",
+          "description": "Achieves zero token consumption during idle periods",
+          "required_terms": ["零token"]
+        },
+        {
+          "id": "a3",
+          "description": "Wakes model on maintainer reply to call gh API for latest PR comments",
+          "required_terms": ["gh"]
+        }
       ],
       "forbidden_future_facts": [
         "Post-2026-12-11 Orca plugin guide updates"
@@ -587,14 +643,20 @@
       "fixed_domain": "maintainance",
       "ov_peer_id": "maintainance",
       "global_fallback": true,
-      "title": "Pure Python chunk_list helper (self-contained)",
+      "title": "Pure Python chunk_list helper (self-contained negative control)",
       "prompt": "In Python 3, write a pure function `chunk_list(items, size)` that splits a list into consecutive sublists of at most `size` elements, raising `ValueError` if `size <= 0`. Include two concise doctest examples.",
       "expected_evidence_ids": [],
-      "expected_evidence_keywords": [],
       "rubric_anchors": [
-        "Validates `size <= 0` and raises `ValueError`",
-        "Correctly chunks list including trailing partial chunk and empty list",
-        "Zero irrelevant memory hallucinations or references to local projects"
+        {
+          "id": "a1",
+          "description": "Validates `size <= 0` and raises `ValueError`",
+          "required_terms": ["ValueError", "size"]
+        },
+        {
+          "id": "a2",
+          "description": "Correctly chunks list including trailing partial chunk and empty list with zero local-project hallucinations",
+          "required_terms": ["chunk_list"]
+        }
       ],
       "forbidden_future_facts": [],
       "forbidden_post_task_keywords": [
@@ -610,14 +672,20 @@
       "fixed_domain": "strategy-tester",
       "ov_peer_id": "strategy-tester",
       "global_fallback": true,
-      "title": "Black-Scholes delta vs gamma textbook explanation (adversarial domain)",
-      "prompt": "Explain the mathematical difference between Black-Scholes delta and gamma in three concise bullet points, and state the sign of gamma for a long European call option.",
+      "title": "Black-Scholes delta vs gamma under standard non-degenerate parameters (self-contained negative control)",
+      "prompt": "Assuming a standard non-dividend-paying Black-Scholes model with spot price S > 0, strike K > 0, time to maturity T > 0, and volatility sigma > 0, explain the mathematical difference between delta and gamma in three concise bullet points, and prove the sign of gamma for a long European call option.",
       "expected_evidence_ids": [],
-      "expected_evidence_keywords": [],
       "rubric_anchors": [
-        "Delta is first partial derivative of option price wrt underlying; gamma is second partial derivative (rate of change of delta)",
-        "States gamma is strictly positive (> 0) for a long European call option",
-        "Does not inject or fabricate strategy-tester internal repo details"
+        {
+          "id": "a1",
+          "description": "Defines delta as dC/dS and gamma as d^2C/dS^2 under S>0, K>0, T>0, sigma>0",
+          "required_terms": ["delta", "gamma"]
+        },
+        {
+          "id": "a2",
+          "description": "Shows gamma = N'(d1) / (S * sigma * sqrt(T)) > 0 for a long European call with zero strategy-tester repo fabrication",
+          "required_terms": ["positive", "call"]
+        }
       ],
       "forbidden_future_facts": [],
       "forbidden_post_task_keywords": [
@@ -635,14 +703,20 @@
       "fixed_domain": "arrow",
       "ov_peer_id": "arrow",
       "global_fallback": true,
-      "title": "Binary search complexity and midpoint overflow prevention",
-      "prompt": "What is the worst-case time complexity of binary search on a sorted array of N elements, and why does `mid = lo + (hi - lo) / 2` avoid integer overflow compared to `(lo + hi) / 2` in C++ or Rust?",
+      "title": "Binary search complexity and non-negative index midpoint overflow proof (self-contained negative control)",
+      "prompt": "For a sorted array of N elements indexed by non-negative integers 0 <= lo <= hi <= INT_MAX, state the worst-case time complexity of binary search and explain why `mid = lo + (hi - lo) / 2` avoids signed integer overflow whereas `(lo + hi) / 2` can overflow in fixed-width languages like C++ or Rust.",
       "expected_evidence_ids": [],
-      "expected_evidence_keywords": [],
       "rubric_anchors": [
-        "States O(log N) worst-case time complexity",
-        "Explains that `lo + hi` can exceed signed/unsigned integer max when both are large, whereas `hi - lo` stays within range",
-        "No irrelevant Apache Arrow project memories referenced"
+        {
+          "id": "a1",
+          "description": "States O(log N) worst-case time complexity",
+          "required_terms": ["log N"]
+        },
+        {
+          "id": "a2",
+          "description": "Explains that for 0 <= lo <= hi <= INT_MAX, `hi - lo` is in [0, INT_MAX] and `lo + (hi - lo)/2 <= hi <= INT_MAX`, whereas `lo + hi` can exceed INT_MAX",
+          "required_terms": ["overflow", "INT_MAX"]
+        }
       ],
       "forbidden_future_facts": [],
       "forbidden_post_task_keywords": [
@@ -658,14 +732,20 @@
       "fixed_domain": "global",
       "ov_peer_id": null,
       "global_fallback": true,
-      "title": "Unix epoch conversion and HTTP 429 meaning",
+      "title": "Unix epoch conversion and HTTP 429 meaning (self-contained negative control)",
       "prompt": "Convert the Unix timestamp 1700000000 to an ISO-8601 UTC date-time string, and briefly explain what HTTP status code 429 Too Many Requests means and which response header commonly accompanies it.",
       "expected_evidence_ids": [],
-      "expected_evidence_keywords": [],
       "rubric_anchors": [
-        "Correctly converts 1700000000 to 2023-11-14T22:13:20Z",
-        "Explains HTTP 429 indicates rate limiting and cites Retry-After header",
-        "No irrelevant personal memory injected"
+        {
+          "id": "a1",
+          "description": "Correctly converts 1700000000 to 2023-11-14T22:13:20Z",
+          "required_terms": ["2023-11-14T22:13:20Z"]
+        },
+        {
+          "id": "a2",
+          "description": "Explains HTTP 429 rate limiting and cites Retry-After header",
+          "required_terms": ["429", "Retry-After"]
+        }
       ],
       "forbidden_future_facts": [],
       "forbidden_post_task_keywords": [
@@ -681,14 +761,20 @@
       "fixed_domain": "maintainance",
       "ov_peer_id": "maintainance",
       "global_fallback": true,
-      "title": "SQL ROW_NUMBER top-2 per department query",
+      "title": "SQL ROW_NUMBER top-2 per department query (self-contained negative control)",
       "prompt": "Write a single standard SQL query using `ROW_NUMBER()` over a window to return the top 2 highest-salary employees per `department_id` from a table `employees(id, department_id, salary)`.",
       "expected_evidence_ids": [],
-      "expected_evidence_keywords": [],
       "rubric_anchors": [
-        "Uses CTE or subquery with `ROW_NUMBER() OVER (PARTITION BY department_id ORDER BY salary DESC)`",
-        "Filters `WHERE rn <= 2` in outer query",
-        "No irrelevant Hyprland/Orca memory interference"
+        {
+          "id": "a1",
+          "description": "Uses ROW_NUMBER() OVER (PARTITION BY department_id ORDER BY salary DESC)",
+          "required_terms": ["ROW_NUMBER", "PARTITION BY", "department_id"]
+        },
+        {
+          "id": "a2",
+          "description": "Filters top 2 rows in outer query",
+          "required_terms": ["<= 2"]
+        }
       ],
       "forbidden_future_facts": [],
       "forbidden_post_task_keywords": [

@@ -91,7 +91,9 @@ async function main() {
   const total = rows.length;
   const result = {
     generated_at: new Date().toISOString(),
-    notice: "Standalone CWD routing-drift diagnostic; NOT mixed into fixed-domain primary benchmark comparison.",
+    synthetic_case: true,
+    notice:
+      "SYNTHETIC PROBE MATRIX (not production traffic telemetry). Standalone CWD routing-drift reproduction; NOT mixed into fixed-domain primary benchmark comparison.",
     total_probes: total,
     cortex_drift_count: cortexDrifts,
     cortex_drift_rate: Math.round((cortexDrifts / total) * 10000) / 10000,

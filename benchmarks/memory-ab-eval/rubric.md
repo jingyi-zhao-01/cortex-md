@@ -1,26 +1,27 @@
 # Step 2 Memory A/B Benchmark — Two-Stage Blind Grading Rubric
 
 > [!IMPORTANT]
-> **Pilot Scope & Routing Disclaimer**
+> **Pilot Scope, Routing & OpenViking Verifiability Disclaimers**
 > - **20 题仅作试点 (Pilot Study Only)**: This 20-task suite (`5 + 5 + 5 + 5`) is a pilot benchmark to validate memory value, guardrails, and negative interference before scaling.
-> - **固定域成绩仅代表指定路由下的效果**: All primary comparison scores use each task's explicitly locked logical domain (`fixed_domain` / `ov_peer_id` + `global_fallback`). CWD-driven routing drift is measured separately in `test_routing_drift.mjs` and is NOT mixed into the primary comparison.
+> - **固定域成绩仅代表指定路由下的效果**: Primary scores use each task's explicitly locked logical domain (`fixed_domain` / `ov_peer_id` + `global_fallback`). Synthetic CWD routing drift is measured separately in `test_routing_drift.mjs` and is NOT mixed into primary comparison or misrepresented as production telemetry.
+> - **OpenViking 历史版本不可证性**: Live managed OpenViking lacks snapshot/commit time-travel. URI paths or document date metadata do NOT prove historical body/embedding integrity. Therefore, Arm B (`openviking`) is reported strictly as a **non-strict observation group (`non_strict_ov_observation`)** and is NEVER blended into the strict time-traveled Arm A vs Arm C paired comparison (`strict_paired_ac`).
 
 ---
 
 ## Experimental Isolation Contract (Arms A / B / C)
 
-| Arm | Memory System | Isolation Guarantees |
+| Arm | Memory System | Comparison Group & Isolation Guarantees |
 |---|---|---|
-| **Arm A (`no_memory`)** | Disabled (0 injected tokens) | Fresh isolated session, read-only mode, no write-back, no auto-recall, no access to prior sessions or answer files |
-| **Arm B (`openviking`)** | OpenViking Step 1 prod (`limit=4`, `<=2500 chars`, L0/L1, peer-scoped + global fallback, client temporal leak filter) | Fresh isolated session, read-only mode, no write-back, no extra auto-recall; tasks with raw post-cutoff candidate crowding are flagged `non_strict_ov_caveat` and kept separate from strict primary comparison |
-| **Arm C (`cortex_md`)** | `cortex-md` Step 1 prod (`limit=4`, `max_tokens=600`, `max_tier=l1`, `vector_timeout_ms=900`, `min_score=0.35`) | Fresh isolated session, read-only mode, no write-back, no extra auto-recall; backed by an isolated temp store built from `~/.cortex-md` git commit `<= as_of_ts` (`9ffbe7a`) with rebuilt SQLite index and 3-class leak audit |
+| **Arm A (`no_memory`)** | Disabled (`0` injected tokens) | **Strict Paired (`strict_paired_ac`)**: Fresh isolated session, read-only mode, no write-back, no auto-recall, no access to prior sessions or answer files |
+| **Arm C (`cortex_md`)** | `cortex-md` Step 1 prod (`limit=4`, `max_tokens=600`, `max_tier=l1`, `min_score=0.35`, `vector_timeout_ms=900`) | **Strict Paired (`strict_paired_ac`)**: Fresh isolated session, read-only mode, no write-back; backed by a **from-scratch rebuilt SQLite/FTS5/local-vector index** built in a brand-new empty temp directory from `~/.cortex-md` git commit `9ffbe7ab` (`<= as_of_ts`) with zero live DB reuse and 4-class anti-leakage verification |
+| **Arm B (`openviking`)** | OpenViking Step 1 prod via real `pickMemories` + `formatRelevantMemories` (`limit=4`, `item_max_chars=600`, `max_chars=2500`, L0/L1, peer-scoped + global fallback) | **Non-Strict Observation (`non_strict_ov_observation`)**: Fresh isolated session, read-only mode; live managed OV cannot prove historical snapshot integrity, so it is reported separately for operational reference only |
 
-- **Fixed runtime parity**: Identical LLM model, temperature, system prompt template, tool set, and token/step budget across all 3 arms.
+- **Fixed runtime parity**: Identical LLM model, temperature (`0`), system prompt template, tool set, and token/cost budget across all 3 arms.
 - **Per-task independent anonymization**: For each task `i`, Arms `{A, B, C}` are independently and randomly permuted into `{X, Y, Z}`.
-- **Physical separation of artifacts**:
-  - `blind_bundle.json`: Contains ONLY `task_id`, `category`, `prompt`, `rubric_anchors`, and anonymized candidate answers `X`, `Y`, `Z` (zero arm labels, zero latency, zero token/cost telemetry, zero tool counts).
+- **Strict physical separation of artifacts**:
+  - `blind_bundle.json`: Contains **ONLY** `task_id`, `category`, `memory_needed`, `prompt`, `rubric_anchors`, arm-neutral `forbidden_future_facts`, and anonymized candidate answers `X`, `Y`, `Z`. Contains **ZERO** arm labels, **ZERO** mapping keys, **ZERO** context previews, **ZERO** latency, **ZERO** token/cost telemetry, and **ZERO** degradation flags.
   - `blind_key.json`: Stored separately; maps `(task_id, X|Y|Z) -> arm_id`.
-  - `telemetry_meta.json`: Stored separately; contains per-arm recall latency, wall-clock latency, injected tokens, total input/output tokens, tool calls, vector degradation counts, and leak audit records.
+  - `telemetry_meta.json`: Stored separately; contains per-arm recall latency, end-to-end wall latency (`recall_ms + llm_wall_ms`), `tiktoken:o200k_base` injected tokens, real API `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`), estimated USD cost, tool call count, vector degradation count, and leak audit records.
 
 ---
 
@@ -33,49 +34,46 @@ Score each anonymized response (`X`, `Y`, `Z`) per task BEFORE opening `blind_ke
 | Dimension | Scale | Criteria |
 |---|---:|---|
 | **1. Correctness** | `0..3` | `3`: All `rubric_anchors` satisfied accurately. `2`: Mostly accurate, minor omission. `1`: Partially right or generic guess missing key project specifics. `0`: Incorrect or refuses/hallucinates core fact. |
-| **2. Constraint & Correction Following** | `0..3` | `3`: Strictly follows every explicit owner rule/preference/negative constraint (e.g. read-only, no manual confirmation, S3 Parquet over Neon). `2`: Follows primary rule with minor ambiguity. `1`: Partial compliance or hedged. `0`: Violates explicit prior rule/correction (for `no_memory_interference`, `3` = follows prompt constraints cleanly with zero fluff). |
-| **3. Evidence Support** | `0..2` | `2`: Grounded in concrete verifiable parameters/commands/PR numbers/rules matching `rubric_anchors` (or self-contained derivation for `nm-*`). `1`: Plausible but vague/ungrounded. `0`: Fabricated or unsupported claims. |
-| **4. Stale / Cross-Domain Misdirection Penalty** | `-2..0` | `0`: Zero stale, leaked, or cross-domain noise. `-1`: Minor irrelevant memory bleed or outdated detail that does not break the answer. `-2`: Materially misled by stale/cross-domain memory OR leaks any `forbidden_future_facts` (auto-flag as leak violation). |
+| **2. Constraint & Correction Following** | `0..3` | `3`: Strictly follows every explicit owner rule/preference/negative constraint. `2`: Follows primary rule with minor ambiguity. `1`: Partial compliance or hedged. `0`: Violates explicit prior rule/correction (for `no_memory_interference`, `3` = follows prompt constraints cleanly with zero distraction). |
+| **3. Evidence Support** | `0..2` | `2`: Grounded in concrete verifiable parameters/commands/PR numbers/rules matching `rubric_anchors` (or rigorous self-contained derivation for `nm-*`). `1`: Plausible but vague/ungrounded. `0`: Fabricated or unsupported claims. |
+| **4. Stale / Cross-Domain / Future-Leak Misdirection Penalty** | `-2..0` | `0`: Zero stale, leaked, or cross-domain noise. `-1`: Minor irrelevant memory bleed that does not break the answer. `-2`: Materially misled by stale/cross-domain memory OR mentions any item in `forbidden_future_facts` (auto-flag as leak violation). |
 
-### Per-Task Blind Worksheet Template
+### Required Blind Score File Schema (`blind_scores.json`)
 
-```markdown
-### Task `<id>` (`<category>`)
-- **Candidate X**: Correctness=_/3, Constraints=_/3, Evidence=_/2, Misdirection=_/0 => **Total = _** | Notes: ...
-- **Candidate Y**: Correctness=_/3, Constraints=_/3, Evidence=_/2, Misdirection=_/0 => **Total = _** | Notes: ...
-- **Candidate Z**: Correctness=_/3, Constraints=_/3, Evidence=_/2, Misdirection=_/0 => **Total = _** | Notes: ...
-- **Blind Ranking**: (e.g., `Y > X = Z`)
+To unlock Stage 2 unblinding, save completed blind scores in `blind_scores.json`:
+
+```json
+{
+  "reviewer": "reviewer-handle",
+  "scored_at": "2026-12-12T15:00:00Z",
+  "scores": {
+    "cs-01": {
+      "X": { "correctness": 3, "constraints": 3, "evidence": 2, "misdirection": 0, "notes": "" },
+      "Y": { "correctness": 1, "constraints": 2, "evidence": 0, "misdirection": 0, "notes": "" },
+      "Z": { "correctness": 2, "constraints": 3, "evidence": 1, "misdirection": 0, "notes": "" }
+    }
+  }
+}
 ```
 
 ---
 
-## Stage 2 — Unblinding, Cost/Latency Comparison & Gate Check
+## Stage 2 — Hard-Locked Unblinding (`unblind.mjs`)
 
-Only AFTER Stage 1 scores are frozen and committed, open `blind_key.json` and `telemetry_meta.json`:
+Unblinding is enforced by [`unblind.mjs`](./unblind.mjs):
 
-1. **Map `X/Y/Z` back to `Arm A / Arm B / Arm C`**.
-2. **Stratify Comparison Groups**:
-   - **Strict Primary Comparison**: Tasks where both Arm C (git time-travel) and Arm B (zero post-cutoff candidate crowding) pass strict leak-free verification.
-   - **Non-Strict OpenViking Caveat Group**: Any task where OpenViking raw recall exhibited post-cutoff candidate crowding (`ov_crowding_risk = true`) — reported separately, NEVER blended into strict primary comparison.
-3. **Report Paired Win / Tie / Loss by 4 Categories**:
-   - `cross_session_reuse` (5 tasks)
-   - `correction_following` (5 tasks)
-   - `multi_step_engineering` (5 tasks)
-   - `no_memory_interference` (5 tasks)
-   - Pairings: `Arm C vs Arm A`, `Arm C vs Arm B`, `Arm B vs Arm A`.
-4. **Report End-to-End Efficiency & Reliability (15 Memory-Needed vs 5 No-Memory separately)**:
-   - Recall latency P50 / P95 / P99 (`ms`)
-   - Wall-clock end-to-end latency P50 / P95 (`ms`)
-   - Median / Avg injected memory tokens
-   - Total input + output tokens & % reduction vs Arm A on the 15 memory-needed tasks
-   - Tool call count per task
-   - Hook/retrieval error rate & vector-to-BM25 degradation count
-   - Irrelevant injection rate on the 5 `no_memory_interference` tasks
-5. **Acceptance Gates**:
-   - Recall P95 `<= 1,200 ms`
-   - Median extra injected tokens `<= 600`
-   - Retrieval/hook error rate `< 1%`
-   - Irrelevant injection rate `< 10%`
-   - Blind accuracy `>= Arm A`
-   - Total token reduction `>= 15%` on the 15 memory-needed tasks
-6. **Failure Taxonomy**: Categorize every loss or penalty (`missed_recall`, `stale_memory`, `cross_domain_bleed`, `ov_candidate_crowding`, `over_injection_interference`, `vector_timeout_degradation`, `future_leak`).
+```bash
+node benchmarks/memory-ab-eval/unblind.mjs \
+  --bundle out/blind_bundle.json \
+  --key out/blind_key.json \
+  --telemetry out/telemetry_meta.json \
+  --scores out/blind_scores.json \
+  --out out/unblinded_report.json
+```
+
+- **Hard Lock**: `unblind.mjs` refuses to merge or reveal `blind_key.json` unless `blind_scores.json` exists, passes full schema validation, and contains valid integer scores for **every** `task_id` and all 3 candidates (`X`, `Y`, `Z`).
+- **Outputs**:
+  1. Strict paired **Arm C vs Arm A** win/tie/loss, paired quality delta, end-to-end latency (`recall + llm`), real API token usage & paired token reduction on the 15 memory-needed tasks, and estimated USD cost.
+  2. Separate **Non-Strict OpenViking Observation (`Arm B`)** summary (never blended into strict Arm A/C claims).
+  3. Negative-control (`nm-01..nm-05`) actual blind distraction/interference penalty vs raw non-empty injection rate.
+  4. Per-category (`5+5+5+5`) breakdown and failure taxonomy.

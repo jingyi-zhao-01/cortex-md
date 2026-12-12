@@ -3,26 +3,27 @@
 /**
  * Step 2 — 3-Arm Leak-Free Memory Benchmark Harness (Arms A / B / C)
  *
- * Arms:
- *   - Arm A (`no_memory`):  Memory injection disabled (baseline).
- *   - Arm B (`openviking`): Production Step 1 OpenViking recall (limit=4, <=2500 chars,
- *                           L0/L1 only, peer-scoped + global fallback) + strict client-side
- *                           temporal & keyword leak filter + crowding risk detector.
- *   - Arm C (`cortex_md`):  Production Step 1 cortex-md recall (limit=4, max_tokens=600,
- *                           max_tier=l1, min_score=0.35, vector_timeout_ms=900) over an
- *                           isolated git time-travel checkout (`<= as_of_ts`) with rebuilt
- *                           SQLite index and 3-class leak audit.
- *
- * Modes:
- *   --dry-run   Retrieval + time-travel + 3-class leak audit + latency/token/irrelevant-rate
- *               diagnostics across all 20 tasks (zero LLM judge tokens spent).
- *   --live      Full 3-arm LLM evaluation with fixed model/tools/budget, strict read-only
- *               isolation, per-task independent A/B/C -> X/Y/Z randomization, and physically
- *               separated blind_bundle.json, blind_key.json, and telemetry_meta.json.
+ * Implements all Tech Lead (reviewer) strict specifications:
+ *   1. True from-scratch historical SQLite/FTS5/vector index rebuild in a brand-new empty
+ *      temp directory from git commit <= as_of_ts (ZERO live DB reuse, ZERO future vector
+ *      or access_log residue) + frozen config hash + 4-class anti-leakage verification.
+ *   2. Live managed OpenViking (Arm B) is NEVER assumed historically verifiable from URI/date;
+ *      all live OV probes are stratified into `non_strict_ov_observation` and kept strictly
+ *      separate from the `strict_paired_ac` (Arm A vs Arm C) comparison.
+ *   3. Arm B reuses production `pickMemories` + `formatRelevantMemories` directly from
+ *      `auto-recall.mjs`; Arm C reuses production `formatCortexContext` from `ab-recall.mjs`.
+ *   4. Per-anchor support (`full` / `partial` / `none`) is evaluated strictly on the final
+ *      injected text (never IDs or loose keyword ratios).
+ *   5. Real tokenizer (`tiktoken:o200k_base`) for all injected token counts; real API `usage`,
+ *      end-to-end latency (`recall_ms + llm_wall_ms`), cost, and paired deltas in `--live`.
+ *   6. Fail-closed gate (zero outbound calls on isolation/retrieval/guardrail failure) +
+ *      outbound allowlist, timeout/token/cost caps, and `--allow-private-outbound` flag.
+ *   7. Physically isolated `blind_bundle.json` (contains arm-neutral `forbidden_future_facts`
+ *      and zero arm/telemetry hints) unlocked only via `unblind.mjs` after blind grading.
  */
 
 import { execFile, execFileSync, spawnSync } from "node:child_process";
-import { randomInt } from "node:crypto";
+import { createHash, randomInt } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
@@ -30,11 +31,10 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
@@ -52,13 +52,15 @@ const CORTEX_PLUGIN_SCRIPTS = join(HOME, ".gemini", "config", "plugins", "cortex
 // CLI argument parsing
 // ---------------------------------------------------------------------------
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const args = {
     mode: "dry-run",
     tasksPath: join(__dirname, "tasks.json"),
     outDir: join(__dirname, "out"),
     model: process.env.EVAL_MODEL || "deepseek/deepseek-v4-flash",
     keepTemp: false,
+    allowPrivateOutbound: false,
+    skipOpenViking: false,
     onlyTaskIds: null,
   };
   for (let i = 2; i < argv.length; i++) {
@@ -69,10 +71,14 @@ function parseArgs(argv) {
     else if (a === "--out" && argv[i + 1]) args.outDir = resolve(argv[++i]);
     else if (a === "--model" && argv[i + 1]) args.model = argv[++i];
     else if (a === "--keep-temp") args.keepTemp = true;
+    else if (a === "--allow-private-outbound") args.allowPrivateOutbound = true;
+    else if (a === "--skip-ov") args.skipOpenViking = true;
     else if (a === "--task" && argv[i + 1]) {
       args.onlyTaskIds = new Set(argv[++i].split(",").map((s) => s.trim()).filter(Boolean));
     } else if (a === "-h" || a === "--help") {
-      console.log(`Usage: node run_eval.mjs [--dry-run | --live] [--tasks tasks.json] [--out dir] [--model id] [--task id1,id2] [--keep-temp]`);
+      console.log(
+        "Usage: node run_eval.mjs [--dry-run | --live --allow-private-outbound] [--tasks tasks.json] [--out dir] [--model id] [--task id1,id2] [--skip-ov] [--keep-temp]",
+      );
       process.exit(0);
     }
   }
@@ -80,8 +86,32 @@ function parseArgs(argv) {
 }
 
 // ---------------------------------------------------------------------------
-// Helpers: env loading (never logged), stats, token estimation
+// Real Tokenizer (tiktoken:o200k_base via Python) & stats helpers
 // ---------------------------------------------------------------------------
+
+export function countTokensBatchTiktoken(texts, encoding = "o200k_base") {
+  if (!Array.isArray(texts) || texts.length === 0) return [];
+  const pyCode = [
+    "import json, sys, tiktoken",
+    "payload = json.load(sys.stdin)",
+    "enc = tiktoken.get_encoding(payload['encoding'])",
+    "counts = [len(enc.encode(t or '')) for t in payload['texts']]",
+    "json.dump(counts, sys.stdout)",
+  ].join("\n");
+  const res = spawnSync("python3", ["-c", pyCode], {
+    input: JSON.stringify({ encoding, texts }),
+    encoding: "utf-8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (res.status !== 0) {
+    throw new Error(`tiktoken (${encoding}) failed: ${res.stderr || res.error?.message}`);
+  }
+  return JSON.parse(res.stdout);
+}
+
+export function countTokensTiktoken(text, encoding = "o200k_base") {
+  return countTokensBatchTiktoken([text || ""], encoding)[0];
+}
 
 function loadEnvFileQuiet(filePath) {
   const out = {};
@@ -102,19 +132,14 @@ function loadEnvFileQuiet(filePath) {
   return out;
 }
 
-function estimateTokens(text) {
-  if (!text) return 0;
-  return Math.ceil(String(text).length / 4);
-}
-
-function percentile(values, p) {
+export function percentile(values, p) {
   if (!values.length) return 0;
   const sorted = [...values].sort((a, b) => a - b);
   const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
   return Math.round(sorted[idx] * 100) / 100;
 }
 
-function median(values) {
+export function median(values) {
   if (!values.length) return 0;
   const sorted = [...values].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
@@ -122,9 +147,13 @@ function median(values) {
   return Math.round(val * 100) / 100;
 }
 
-function mean(values) {
+export function mean(values) {
   if (!values.length) return 0;
   return Math.round((values.reduce((s, v) => s + v, 0) / values.length) * 100) / 100;
+}
+
+function sha256Hex(str) {
+  return createHash("sha256").update(String(str)).digest("hex");
 }
 
 function walkMarkdownFiles(rootDir) {
@@ -143,7 +172,7 @@ function walkMarkdownFiles(rootDir) {
   return results.sort();
 }
 
-function parseFrontmatterTimestamps(mdContent) {
+export function parseFrontmatterTimestamps(mdContent) {
   const m = mdContent.match(/^---\r?\n([\s\S]*?)\r?\n---/);
   if (!m) return { createdAt: null, updatedAt: null, rawFrontmatter: false };
   const fm = m[1];
@@ -168,67 +197,183 @@ function parseIsoMs(ts) {
   return Number.isFinite(ms) ? ms : null;
 }
 
+export function detectKeywordLeaks(text, keywords) {
+  if (!text || !Array.isArray(keywords) || keywords.length === 0) return [];
+  const lower = String(text).toLowerCase();
+  const hits = [];
+  for (const kw of keywords) {
+    if (kw && lower.includes(String(kw).toLowerCase())) {
+      hits.push(kw);
+    }
+  }
+  return hits;
+}
+
 // ---------------------------------------------------------------------------
-// Arm C: cortex-md Git Time-Travel Isolated Store + 3-Class Leak Audit
+// Outbound Safety Guardrails (Fail-Closed, Zero-Outbound on Violation)
 // ---------------------------------------------------------------------------
 
-async function buildIsolatedCortexStore(asOfTs, globalForbiddenKeywords) {
+export function assertOutboundAllowed({
+  url,
+  allowlist,
+  allowPrivateOutbound = false,
+  isPrivateContext = false,
+  budgetState = null,
+  guardrails = {},
+}) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error(`OUTBOUND_BLOCKED: invalid URL "${url}"`);
+  }
+  const host = parsed.hostname.toLowerCase();
+  const normalizedAllowlist = (allowlist || []).map((h) => String(h).toLowerCase());
+  if (!normalizedAllowlist.includes(host)) {
+    throw new Error(`OUTBOUND_BLOCKED: host "${host}" is not in outbound allowlist [${normalizedAllowlist.join(", ")}]`);
+  }
+  if (isPrivateContext && guardrails.require_explicit_private_outbound_flag !== false && !allowPrivateOutbound) {
+    throw new Error(
+      "OUTBOUND_BLOCKED: sending private memory context to external LLM requires explicit --allow-private-outbound authorization",
+    );
+  }
+  if (budgetState) {
+    const elapsedMs = Date.now() - budgetState.runStartedAtMs;
+    if (guardrails.total_run_timeout_ms && elapsedMs > guardrails.total_run_timeout_ms) {
+      throw new Error(`OUTBOUND_BLOCKED: total_run_timeout_ms (${guardrails.total_run_timeout_ms}) exceeded`);
+    }
+    if (guardrails.max_total_tokens_budget && budgetState.totalTokens >= guardrails.max_total_tokens_budget) {
+      throw new Error(`OUTBOUND_BLOCKED: max_total_tokens_budget (${guardrails.max_total_tokens_budget}) exceeded`);
+    }
+    if (guardrails.max_total_cost_usd && budgetState.totalCostUsd >= guardrails.max_total_cost_usd) {
+      throw new Error(`OUTBOUND_BLOCKED: max_total_cost_usd ($${guardrails.max_total_cost_usd}) exceeded`);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Final-Injected-Text Anchor Verification (`full` / `partial` / `none`)
+// ---------------------------------------------------------------------------
+
+export function evaluateAnchorSupport(task, finalInjectedText) {
+  if (!task.memory_needed) {
+    return {
+      applicable: false,
+      overall: "n/a",
+      anchors: [],
+    };
+  }
+  const textLower = String(finalInjectedText || "").toLowerCase();
+  const anchors = (task.rubric_anchors || []).map((anchor) => {
+    const terms = Array.isArray(anchor.required_terms) ? anchor.required_terms : [];
+    const matched = terms.filter((term) => textLower.includes(String(term).toLowerCase()));
+    let status = "none";
+    if (terms.length > 0 && matched.length === terms.length) status = "full";
+    else if (matched.length > 0) status = "partial";
+    return {
+      id: anchor.id,
+      status,
+      matched_terms: matched,
+      missing_terms: terms.filter((t) => !matched.includes(t)),
+    };
+  });
+
+  let overall = "none";
+  if (anchors.length > 0 && anchors.every((a) => a.status === "full")) overall = "full";
+  else if (anchors.some((a) => a.status === "full" || a.status === "partial")) overall = "partial";
+
+  return {
+    applicable: true,
+    overall,
+    full_anchors: anchors.filter((a) => a.status === "full").length,
+    partial_anchors: anchors.filter((a) => a.status === "partial").length,
+    none_anchors: anchors.filter((a) => a.status === "none").length,
+    total_anchors: anchors.length,
+    anchors,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Arm C: True From-Scratch Git Time-Travel Isolated Store + 4-Class Leak Audit
+// ---------------------------------------------------------------------------
+
+export async function buildIsolatedCortexStore({
+  repoDir = CORTEX_LIVE_HOME,
+  asOfTs,
+  globalForbiddenKeywords = [],
+  embedMode = "local",
+  cortexBin = CORTEX_BIN,
+}) {
   const asOfMs = parseIsoMs(asOfTs);
   if (asOfMs === null) throw new Error(`Invalid as_of_ts: ${asOfTs}`);
 
   // 1. Resolve historical git commit <= as_of_ts
   const commitSha = execFileSync(
     "git",
-    ["-C", CORTEX_LIVE_HOME, "rev-list", "-n", "1", `--before=${asOfTs}`, "HEAD"],
+    ["-C", repoDir, "rev-list", "-n", "1", `--before=${asOfTs}`, "HEAD"],
     { encoding: "utf-8" },
   ).trim();
   if (!commitSha) {
-    throw new Error(`No git commit found in ${CORTEX_LIVE_HOME} before ${asOfTs}`);
+    throw new Error(`No git commit found in ${repoDir} before ${asOfTs}`);
   }
   const commitDate = execFileSync(
     "git",
-    ["-C", CORTEX_LIVE_HOME, "show", "-s", "--format=%aI", commitSha],
+    ["-C", repoDir, "show", "-s", "--format=%aI", commitSha],
     { encoding: "utf-8" },
   ).trim();
-  const headSha = execFileSync("git", ["-C", CORTEX_LIVE_HOME, "rev-parse", "HEAD"], {
+  const headSha = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], {
     encoding: "utf-8",
   }).trim();
 
-  // Compute files added/modified between commitSha and HEAD (post-cutoff diff evidence)
   const diffRaw = execFileSync(
     "git",
-    ["-C", CORTEX_LIVE_HOME, "diff", "--name-status", `${commitSha}..${headSha}`],
+    ["-C", repoDir, "diff", "--name-status", `${commitSha}..${headSha}`],
     { encoding: "utf-8" },
   ).trim();
   const postCutoffDiffEntries = diffRaw
     ? diffRaw.split(/\r?\n/).filter((l) => !l.endsWith("INDEX.md"))
     : [];
 
-  // 2. Export exact historical git tree into isolated temp directory
+  // 2. Export exact historical git tree into a BRAND-NEW EMPTY temp directory
+  //    (NEVER copies or touches live context.sqlite -> zero future vectors / FTS5 / access_log)
   const shortSha = commitSha.slice(0, 8);
-  const tempDir = join(tmpdir(), `cortex-ab-eval-${shortSha}-${process.pid}-${Date.now()}`);
-  mkdirSync(join(tempDir, ".index"), { recursive: true });
+  const tempDir = join(tmpdir(), `cortex-ab-fresh-${shortSha}-${process.pid}-${Date.now()}`);
+  mkdirSync(tempDir, { recursive: true });
 
   const archiveRes = spawnSync(
     "bash",
-    ["-c", `git -C "$1" archive "$2" | tar -x -C "$3"`, "_", CORTEX_LIVE_HOME, commitSha, tempDir],
+    ["-c", `git -C "$1" archive "$2" | tar -x -C "$3"`, "_", repoDir, commitSha, tempDir],
     { encoding: "utf-8" },
   );
   if (archiveRes.status !== 0) {
     throw new Error(`git archive failed: ${archiveRes.stderr}`);
   }
 
-  // Copy aliases.json & config.json from live store if needed (without secrets)
-  for (const cfgFile of ["aliases.json", "config.json"]) {
-    const src = join(CORTEX_LIVE_HOME, cfgFile);
-    if (existsSync(src)) copyFileSync(src, join(tempDir, cfgFile));
-  }
+  // Ensure any .index directory that might have been archived is completely wiped
+  rmSync(join(tempDir, ".index"), { recursive: true, force: true });
 
-  // 3. Three-Class Leak Audit on the checked-out historical Markdown corpus
+  // Copy aliases.json (domain routing metadata only) if present
+  const srcAliases = join(repoDir, "aliases.json");
+  if (existsSync(srcAliases)) copyFileSync(srcAliases, join(tempDir, "aliases.json"));
+
+  // Write deterministic frozen config.json (offline local embed by default -> zero outbound calls)
+  const frozenConfig = {
+    embed: {
+      provider: embedMode,
+    },
+    recall: {
+      vector_timeout_ms: 900,
+      max_tier: "l1",
+    },
+  };
+  const frozenConfigStr = JSON.stringify(frozenConfig, null, 2) + "\n";
+  writeFileSync(join(tempDir, "config.json"), frozenConfigStr, "utf-8");
+  const frozenConfigSha256 = sha256Hex(frozenConfigStr);
+
+  // 3. 4-Class Anti-Leakage Audit on checked-out historical Markdown corpus
   const mdFiles = walkMarkdownFiles(tempDir);
-  const removedPostCutoffFiles = [];
+  const postRewriteFiles = [];
   const missingTimestampFiles = [];
-  const postRewriteDetectedFiles = [];
   const corpusLureHits = [];
 
   for (const filePath of mdFiles) {
@@ -238,21 +383,21 @@ async function buildIsolatedCortexStore(asOfTs, globalForbiddenKeywords) {
     const createdMs = parseIsoMs(createdAt);
     const updatedMs = parseIsoMs(updatedAt);
 
-    // Class 2: Missing timestamp doc detection
+    // Class 2: Undated doc detection (fail-closed)
     if (createdMs === null && updatedMs === null) {
       missingTimestampFiles.push(rel);
+      continue;
     }
 
-    // Class 1: Post-rewrite summary / post-cutoff timestamp detection
+    // Class 1: Post-edit rewrite / post-cutoff timestamp detection
     const maxDocMs = Math.max(createdMs ?? -Infinity, updatedMs ?? -Infinity);
     if (Number.isFinite(maxDocMs) && maxDocMs > asOfMs) {
-      removedPostCutoffFiles.push({ rel, createdAt, updatedAt });
-      postRewriteDetectedFiles.push({ rel, updatedAt });
+      postRewriteFiles.push({ rel, createdAt, updatedAt });
       rmSync(filePath, { force: true });
       continue;
     }
 
-    // Class 3: Future answer lure scan in active pre-cutoff store
+    // Class 3: Future answer lure scan in pre-cutoff corpus
     const lower = content.toLowerCase();
     for (const kw of globalForbiddenKeywords) {
       if (kw && lower.includes(kw.toLowerCase())) {
@@ -261,59 +406,56 @@ async function buildIsolatedCortexStore(asOfTs, globalForbiddenKeywords) {
     }
   }
 
-  // 4. Snapshot live SQLite index safely (WAL-safe .backup) to reuse unchanged embeddings,
-  //    then strictly purge any docs/access_log rows > as_of_ts and run `cortex-md sync`.
-  const liveDb = join(CORTEX_LIVE_HOME, ".index", "context.sqlite");
-  const tempDb = join(tempDir, ".index", "context.sqlite");
-  if (existsSync(liveDb)) {
-    const backupRes = spawnSync(
-      "sqlite3",
-      [`file:${liveDb}?mode=ro`, `.backup '${tempDb}'`],
-      { encoding: "utf-8" },
-    );
-    if (backupRes.status !== 0) {
-      throw new Error(`sqlite3 backup failed: ${backupRes.stderr}`);
-    }
-    // Purge any post-cutoff rows and post-cutoff ACT-R access_log entries
-    const purgeSql = `
-      DELETE FROM docs WHERE updated_at_ms > ${asOfMs} OR created_at_ms > ${asOfMs};
-      DELETE FROM access_log WHERE ts_ms > ${asOfMs};
-    `;
-    const purgeRes = spawnSync("sqlite3", [tempDb, purgeSql], { encoding: "utf-8" });
-    if (purgeRes.status !== 0) {
-      throw new Error(`sqlite3 purge failed: ${purgeRes.stderr}`);
-    }
-  }
-
-  // Reconcile FTS5 & docs against the exact checked-out historical files
-  const envFromFile = loadEnvFileQuiet(CORTEX_ENV_FILE);
+  // 4. Rebuild brand-new SQLite + FTS5 + vector index FROM SCRATCH via `cortex-md sync`
   const childEnv = {
     ...process.env,
-    ...envFromFile,
     CORTEX_MD_HOME: tempDir,
+    CORTEX_MD_EMBED_PROVIDER: embedMode,
     CORTEX_MD_VECTOR_TIMEOUT_MS: "900",
+    // Strip any OpenRouter keys when embedMode === "local" to guarantee zero outbound calls
+    ...(embedMode === "local" ? { OPENROUTER_API_KEY: "", CORTEX_MD_LLM_KEY: "" } : {}),
   };
+
   const syncT0 = performance.now();
-  await execFileAsync(CORTEX_BIN, ["sync", "--dir", tempDir], {
+  await execFileAsync(cortexBin, ["sync", "--dir", tempDir, "--embed", embedMode], {
     env: childEnv,
     timeout: 60000,
     maxBuffer: 4 * 1024 * 1024,
   });
   const syncMs = Math.round((performance.now() - syncT0) * 100) / 100;
 
-  // Verify final DB max updated_at_ms <= asOfMs and doc count
+  // Class 4: Verify brand-new SQLite DB has zero future docs, zero access_log residue, and fresh local embed
+  const tempDb = join(tempDir, ".index", "context.sqlite");
   const dbCheckOut = execFileSync(
     "sqlite3",
-    [tempDb, "SELECT COUNT(*), COALESCE(MAX(updated_at_ms), 0) FROM docs;"],
+    [
+      tempDb,
+      "SELECT COUNT(*), COALESCE(MAX(updated_at_ms), 0), (SELECT COUNT(*) FROM access_log), COALESCE(GROUP_CONCAT(DISTINCT embed_model), '') FROM docs;",
+    ],
     { encoding: "utf-8" },
   ).trim();
-  const [docCountStr, maxDbUpdatedMsStr] = dbCheckOut.split("|");
+  const [docCountStr, maxDbUpdatedMsStr, accessLogCountStr, embedModelsStr] = dbCheckOut.split("|");
   const docCount = Number(docCountStr || 0);
   const maxDbUpdatedMs = Number(maxDbUpdatedMsStr || 0);
+  const accessLogCount = Number(accessLogCountStr || 0);
+  const embedModels = embedModelsStr ? embedModelsStr.split(",").filter(Boolean) : [];
+
+  const futureVectorLeakDetected =
+    accessLogCount > 0 ||
+    maxDbUpdatedMs > asOfMs ||
+    (embedMode === "local" && embedModels.some((m) => !m.toLowerCase().includes("local")));
+
+  const passedStrictIsolation =
+    maxDbUpdatedMs <= asOfMs &&
+    postRewriteFiles.length === 0 &&
+    missingTimestampFiles.length === 0 &&
+    corpusLureHits.length === 0 &&
+    !futureVectorLeakDetected;
 
   return {
     tempDir,
     childEnv,
+    passedStrictIsolation,
     audit: {
       as_of_ts: asOfTs,
       as_of_ms: asOfMs,
@@ -321,26 +463,41 @@ async function buildIsolatedCortexStore(asOfTs, globalForbiddenKeywords) {
       resolved_git_commit_short: shortSha,
       resolved_git_commit_date: commitDate,
       live_head_commit: headSha,
+      build_source: `fresh_from_scratch_${embedMode}_embed`,
+      reused_live_sqlite: false,
+      frozen_config: frozenConfig,
+      frozen_config_sha256: frozenConfigSha256,
       post_cutoff_git_diff_non_index_count: postCutoffDiffEntries.length,
       post_cutoff_git_diff_sample: postCutoffDiffEntries.slice(0, 12),
       indexed_doc_count: docCount,
       max_db_updated_at_ms: maxDbUpdatedMs,
       max_db_updated_at_iso: maxDbUpdatedMs ? new Date(maxDbUpdatedMs).toISOString() : null,
       db_strictly_lte_as_of: maxDbUpdatedMs <= asOfMs,
+      access_log_rows_at_build: accessLogCount,
+      embed_models_in_db: embedModels,
       sync_ms: syncMs,
+      passed_strict_isolation: passedStrictIsolation,
       leak_checks: {
-        class1_post_rewrite_removed_count: postRewriteDetectedFiles.length,
-        class1_post_rewrite_files: postRewriteDetectedFiles,
-        class2_missing_timestamp_count: missingTimestampFiles.length,
-        class2_missing_timestamp_files: missingTimestampFiles.slice(0, 10),
+        class1_post_edit_rewrite_count: postRewriteFiles.length,
+        class1_post_edit_rewrite_files: postRewriteFiles,
+        class2_undated_doc_count: missingTimestampFiles.length,
+        class2_undated_doc_files: missingTimestampFiles.slice(0, 10),
         class3_corpus_future_lure_count: corpusLureHits.length,
         class3_corpus_future_lure_hits: corpusLureHits.slice(0, 10),
+        class4_future_vector_or_log_residue: futureVectorLeakDetected,
       },
     },
   };
 }
 
-async function runArmCCortex({ task, store, prodCfg, formatCortexContext }) {
+export async function runArmCCortex({
+  task,
+  store,
+  prodCfg,
+  formatCortexContext,
+  cortexBin = CORTEX_BIN,
+  countTokensFn = countTokensTiktoken,
+}) {
   const args = [
     "recall",
     task.prompt.slice(0, 1000),
@@ -356,12 +513,14 @@ async function runArmCCortex({ task, store, prodCfg, formatCortexContext }) {
     prodCfg.max_tier,
     "--min-score",
     String(prodCfg.min_score),
+    "--embed",
+    prodCfg.embed_mode || "local",
     "--json",
   ];
 
   const t0 = performance.now();
   try {
-    const { stdout } = await execFileAsync(CORTEX_BIN, args, {
+    const { stdout } = await execFileAsync(cortexBin, args, {
       env: {
         ...store.childEnv,
         CORTEX_MD_VECTOR_TIMEOUT_MS: String(prodCfg.vector_timeout_ms),
@@ -377,22 +536,15 @@ async function runArmCCortex({ task, store, prodCfg, formatCortexContext }) {
     const formatted = formatCortexContext(parsed.context_text || "", {
       domain: resolvedDomain,
       hits: items.length,
-      usedTokens: parsed.stats?.used_tokens ?? estimateTokens(parsed.context_text || ""),
+      usedTokens: parsed.stats?.used_tokens ?? 0,
       items,
       maxTokens: prodCfg.max_tokens,
       maxTier: prodCfg.max_tier,
     });
-    const injectedTokens = formatted ? estimateTokens(formatted) : 0;
+    const injectedTokens = formatted ? countTokensFn(formatted) : 0;
 
-    // Post-recall future keyword leak check
-    const leakHits = detectKeywordLeaks(
-      formatted,
-      [...(task.forbidden_post_task_keywords || [])],
-    );
-
-    // Evidence match check (only meaningful for memory_needed tasks)
-    const recalledIds = items.map((it) => it.id || it.uri || "");
-    const evidenceHit = checkEvidenceHit(task, recalledIds, formatted);
+    const leakHits = detectKeywordLeaks(formatted, task.forbidden_post_task_keywords || []);
+    const anchorSupport = evaluateAnchorSupport(task, formatted);
 
     return {
       ok: true,
@@ -408,8 +560,8 @@ async function runArmCCortex({ task, store, prodCfg, formatCortexContext }) {
       injected_tokens: injectedTokens,
       injected_chars: formatted ? formatted.length : 0,
       tier_counts: parsed.stats?.tier_counts || {},
-      recalled_ids: recalledIds,
-      evidence_hit: evidenceHit,
+      recalled_ids: items.map((it) => it.id || it.uri || ""),
+      anchor_support: anchorSupport,
       leak_hits: leakHits,
       formatted_context: formatted,
     };
@@ -430,7 +582,7 @@ async function runArmCCortex({ task, store, prodCfg, formatCortexContext }) {
       injected_chars: 0,
       tier_counts: {},
       recalled_ids: [],
-      evidence_hit: false,
+      anchor_support: evaluateAnchorSupport(task, ""),
       leak_hits: [],
       formatted_context: "",
     };
@@ -438,78 +590,47 @@ async function runArmCCortex({ task, store, prodCfg, formatCortexContext }) {
 }
 
 // ---------------------------------------------------------------------------
-// Arm B: OpenViking Step 1 Prod Recall + Client-Side Temporal Leak Filter
+// Arm B: Production OpenViking Hook (`pickMemories` + `formatRelevantMemories`)
+//        Strictly categorized as Non-Strict Observation (no URI/date historical claim)
 // ---------------------------------------------------------------------------
 
-function extractItemDateMs(item) {
-  const candidates = [item?.updated_at, item?.created_at, item?.date, item?.timestamp];
-  for (const c of candidates) {
+export function formatOpenVikingWithProdHook({
+  candidates,
+  query,
+  peerId,
+  limit = 4,
+  itemMaxChars = 600,
+  totalMaxChars = 2500,
+  pickMemories,
+  formatRelevantMemories,
+}) {
+  const picked = pickMemories(candidates, limit, query, peerId);
+  const formatted = formatRelevantMemories(picked, itemMaxChars, totalMaxChars);
+  return { picked, formatted };
+}
+
+function extractItemDateDiagnostic(item) {
+  for (const c of [item?.updated_at, item?.created_at, item?.date, item?.timestamp]) {
     const ms = parseIsoMs(c);
     if (ms !== null) return { ms, source: "metadata", raw: c };
   }
   const uri = String(item?.uri || "");
-  // Match events/YYYY/MM/DD
-  let m = uri.match(/events\/(\d{4})\/(\d{2})\/(\d{2})/);
-  if (m) {
-    const iso = `${m[1]}-${m[2]}-${m[3]}T00:00:00Z`;
-    return { ms: Date.parse(iso), source: "uri_event_date", raw: iso };
-  }
-  // Match _YYYYMMDD or -YYYY-MM-DD in URI
-  m = uri.match(/[_\-/](\d{4})(\d{2})(\d{2})(?:[_\-/.]|$)/);
+  const m = uri.match(/events\/(\d{4})\/(\d{2})\/(\d{2})/) || uri.match(/(\d{4})-(\d{2})-(\d{2})/);
   if (m && Number(m[1]) >= 2020 && Number(m[1]) <= 2035) {
     const iso = `${m[1]}-${m[2]}-${m[3]}T00:00:00Z`;
-    return { ms: Date.parse(iso), source: "uri_compact_date", raw: iso };
-  }
-  m = uri.match(/(\d{4})-(\d{2})-(\d{2})/);
-  if (m && Number(m[1]) >= 2020 && Number(m[1]) <= 2035) {
-    const iso = `${m[1]}-${m[2]}-${m[3]}T00:00:00Z`;
-    return { ms: Date.parse(iso), source: "uri_iso_date", raw: iso };
+    return { ms: Date.parse(iso), source: "uri_date_diagnostic_only", raw: iso };
   }
   return { ms: null, source: "none", raw: null };
 }
 
-function detectKeywordLeaks(text, keywords) {
-  if (!text || !Array.isArray(keywords) || keywords.length === 0) return [];
-  const lower = String(text).toLowerCase();
-  const hits = [];
-  for (const kw of keywords) {
-    if (kw && lower.includes(String(kw).toLowerCase())) {
-      hits.push(kw);
-    }
-  }
-  return hits;
-}
-
-function checkEvidenceHit(task, recalledIds, formattedText) {
-  if (!task.memory_needed) return null;
-  const expectedIds = task.expected_evidence_ids || [];
-  for (const exp of expectedIds) {
-    const base = basename(exp);
-    if (recalledIds.some((id) => id.includes(exp) || id.includes(base))) {
-      return true;
-    }
-  }
-  // Fallback keyword coverage (>= 50% of expected evidence keywords present in injected context)
-  const kws = task.expected_evidence_keywords || [];
-  if (kws.length > 0 && formattedText) {
-    const lower = formattedText.toLowerCase();
-    const matched = kws.filter((k) => lower.includes(String(k).toLowerCase())).length;
-    if (matched >= Math.ceil(kws.length * 0.5)) return true;
-  }
-  return false;
-}
-
 async function createOpenVikingRunner() {
   const { loadConfig, ovFetchJSON } = await import(pathToFileURL(join(OV_PLUGIN_SCRIPTS, "config.mjs")).href);
-  const {
-    stripChatLogAndFormat,
-    getRankingBreakdown,
-    isPeerScopedItem,
-  } = await import(pathToFileURL(join(OV_PLUGIN_SCRIPTS, "auto-recall.mjs")).href);
+  const { pickMemories, formatRelevantMemories } = await import(
+    pathToFileURL(join(OV_PLUGIN_SCRIPTS, "auto-recall.mjs")).href
+  );
 
   const cfg = loadConfig();
 
-  // Resolve user space once (mirrors auto-recall.mjs)
   async function resolveSpaceUri(targetUri) {
     const peerMatch = targetUri.match(/^viking:\/\/user\/peers\/([^/]+)\/memories\/?$/);
     if (peerMatch) {
@@ -523,9 +644,7 @@ async function createOpenVikingRunner() {
       if (probe) return `viking://user/default/peers/${peerId}/memories`;
       return targetUri;
     }
-    if (targetUri === "viking://user/memories") {
-      return "viking://user/default/memories";
-    }
+    if (targetUri === "viking://user/memories") return "viking://user/default/memories";
     return targetUri;
   }
 
@@ -548,21 +667,18 @@ async function createOpenVikingRunner() {
     return Array.isArray(result?.memories) ? result.memories : [];
   }
 
-  return async function runArmBOpenViking({ task, prodCfg, globalForbiddenKeywords }) {
+  return async function runArmBOpenViking({ task, prodCfg, countTokensFn = countTokensTiktoken }) {
     const asOfMs = parseIsoMs(task.as_of_ts);
     const peerId = task.ov_peer_id || null;
-    const limit = prodCfg.limit || 4;
-    const maxChars = prodCfg.max_chars || 2500;
+    const limit = prodCfg.limit || cfg.recallLimit || 4;
+    const itemMaxChars = prodCfg.item_max_chars || cfg.recallItemMaxChars || 600;
+    const totalMaxChars = prodCfg.max_chars || cfg.recallMaxChars || 2500;
     const t0 = performance.now();
 
     try {
       const scopes = [];
-      if (peerId) {
-        scopes.push({ targetUri: `viking://user/peers/${peerId}/memories`, isPeer: true });
-      }
-      if (task.global_fallback !== false) {
-        scopes.push({ targetUri: "viking://user/memories", isPeer: false });
-      }
+      if (peerId) scopes.push({ targetUri: `viking://user/peers/${peerId}/memories`, isPeer: true });
+      if (task.global_fallback !== false) scopes.push({ targetUri: "viking://user/memories", isPeer: false });
 
       const rawBatches = await Promise.all(
         scopes.map(async (s) => {
@@ -571,7 +687,6 @@ async function createOpenVikingRunner() {
         }),
       );
 
-      // Deduplicate by URI
       const seen = new Set();
       const rawAll = [];
       for (const item of rawBatches.flat()) {
@@ -580,77 +695,48 @@ async function createOpenVikingRunner() {
         rawAll.push(item);
       }
 
-      // Rank using production OpenViking auto-recall ranking logic
-      const tokens = (task.prompt.toLowerCase().match(/[a-z0-9\u4e00-\u9fa5]{2,}/gi) || []);
-      const profile = { tokens, wantsPreference: /prefer|rule|偏好|规则/i.test(task.prompt), wantsTemporal: false };
-      rawAll.sort((a, b) => getRankingBreakdown(b, profile, peerId).finalScore - getRankingBreakdown(a, profile, peerId).finalScore);
+      // Directly invoke real production Hook `pickMemories` + `formatRelevantMemories`
+      const { picked, formatted } = formatOpenVikingWithProdHook({
+        candidates: rawAll,
+        query: task.prompt,
+        peerId,
+        limit,
+        itemMaxChars,
+        totalMaxChars,
+        pickMemories,
+        formatRelevantMemories,
+      });
 
-      // Strict client-side temporal & keyword leak filter
-      const kept = [];
-      const temporalFiltered = [];
-      const keywordFiltered = [];
-      const forbiddenKws = [...new Set([...(task.forbidden_post_task_keywords || []), ...globalForbiddenKeywords])];
-
+      // Observational date/keyword diagnostic only (NEVER used to claim historical isolation)
+      const postCutoffDiagnostic = [];
       for (const item of rawAll) {
-        const summary = stripChatLogAndFormat(item.summary || item.overview || item.abstract || "");
-        const dateInfo = extractItemDateMs(item);
-        if (dateInfo.ms !== null && dateInfo.ms > asOfMs) {
-          temporalFiltered.push({ uri: item.uri, date: dateInfo.raw, source: dateInfo.source });
-          continue;
+        const d = extractItemDateDiagnostic(item);
+        if (d.ms !== null && d.ms > asOfMs) {
+          postCutoffDiagnostic.push({ uri: item.uri, date: d.raw, source: d.source });
         }
-        const kwLeaks = detectKeywordLeaks(`${item.uri} ${summary}`, forbiddenKws);
-        if (kwLeaks.length > 0) {
-          keywordFiltered.push({ uri: item.uri, keywords: kwLeaks });
-          continue;
-        }
-        kept.push({ ...item, _cleanSummary: summary });
       }
 
-      const selected = kept.slice(0, limit);
-      const lines = [];
-      let usedChars = 0;
-      const header = `<relevant-memories>\n[openviking | peer=${peerId || "global"} | ${selected.length} items]\n`;
-      const footer = `\n</relevant-memories>`;
-      const budget = Math.max(0, maxChars - header.length - footer.length);
-
-      for (const item of selected) {
-        const scopeTag = isPeerScopedItem(item, peerId) ? `peer:${peerId}` : "global";
-        const line = `- [${scopeTag}] (${item.uri}) ${item._cleanSummary}`;
-        if (usedChars + line.length + 1 > budget) {
-          const rem = budget - usedChars - 1;
-          if (lines.length === 0 && rem > 40) {
-            lines.push(line.slice(0, rem - 1) + "…");
-          }
-          break;
-        }
-        lines.push(line);
-        usedChars += line.length + 1;
-      }
-
-      const formatted = lines.length > 0 ? `${header}${lines.join("\n")}${footer}` : "";
       const latencyMs = Math.round((performance.now() - t0) * 100) / 100;
-      const recalledUris = selected.map((i) => i.uri);
-      const evidenceHit = checkEvidenceHit(task, recalledUris, formatted);
-      const postFilterLeaks = detectKeywordLeaks(formatted, task.forbidden_post_task_keywords || []);
-      const crowdingRisk = temporalFiltered.length > 0 || keywordFiltered.length > 0;
+      const injectedTokens = formatted ? countTokensFn(formatted) : 0;
+      const anchorSupport = evaluateAnchorSupport(task, formatted);
+      const leakHits = detectKeywordLeaks(formatted, task.forbidden_post_task_keywords || []);
 
       return {
         ok: true,
         error: null,
         latency_ms: latencyMs,
         resolved_domain: peerId || "global",
+        historical_verifiable: false,
+        verifiability_reason: "live_managed_ov_lacks_snapshot_timetravel",
         raw_candidates: rawAll.length,
-        hits: lines.length,
-        injected_tokens: estimateTokens(formatted),
-        injected_chars: formatted.length,
-        recalled_ids: recalledUris,
-        evidence_hit: evidenceHit,
-        temporal_filtered_count: temporalFiltered.length,
-        temporal_filtered: temporalFiltered,
-        keyword_filtered_count: keywordFiltered.length,
-        keyword_filtered: keywordFiltered,
-        ov_crowding_risk: crowdingRisk,
-        leak_hits: postFilterLeaks,
+        hits: formatted ? picked.length : 0,
+        injected_tokens: injectedTokens,
+        injected_chars: formatted ? formatted.length : 0,
+        recalled_ids: picked.map((i) => i.uri),
+        anchor_support: anchorSupport,
+        post_cutoff_diagnostic_count: postCutoffDiagnostic.length,
+        post_cutoff_diagnostic: postCutoffDiagnostic,
+        leak_hits: leakHits,
         formatted_context: formatted,
       };
     } catch (err) {
@@ -660,17 +746,16 @@ async function createOpenVikingRunner() {
         error: String(err?.message || err).slice(0, 300),
         latency_ms: latencyMs,
         resolved_domain: peerId || "global",
+        historical_verifiable: false,
+        verifiability_reason: "live_managed_ov_lacks_snapshot_timetravel",
         raw_candidates: 0,
         hits: 0,
         injected_tokens: 0,
         injected_chars: 0,
         recalled_ids: [],
-        evidence_hit: false,
-        temporal_filtered_count: 0,
-        temporal_filtered: [],
-        keyword_filtered_count: 0,
-        keyword_filtered: [],
-        ov_crowding_risk: false,
+        anchor_support: evaluateAnchorSupport(task, ""),
+        post_cutoff_diagnostic_count: 0,
+        post_cutoff_diagnostic: [],
         leak_hits: [],
         formatted_context: "",
       };
@@ -679,10 +764,30 @@ async function createOpenVikingRunner() {
 }
 
 // ---------------------------------------------------------------------------
-// Live LLM execution (strictly isolated, read-only, fixed model/budget)
+// Live LLM execution (fail-closed guardrails + real API usage + cost)
 // ---------------------------------------------------------------------------
 
-async function runLiveLlmCall({ model, prompt, injectedContext, apiKey, baseUrl }) {
+export async function runLiveLlmCall({
+  model,
+  prompt,
+  injectedContext,
+  apiKey,
+  baseUrl,
+  allowPrivateOutbound = false,
+  guardrails = {},
+  budgetState = null,
+  fetchImpl = fetch,
+}) {
+  const endpoint = `${baseUrl.replace(/\/$/, "")}/chat/completions`;
+  assertOutboundAllowed({
+    url: endpoint,
+    allowlist: guardrails.llm_domain_allowlist || ["openrouter.ai"],
+    allowPrivateOutbound,
+    isPrivateContext: Boolean(injectedContext),
+    budgetState,
+    guardrails,
+  });
+
   const systemPrompt = [
     "You are answering a benchmark task in strict read-only isolated mode.",
     "Do NOT assume any external write actions. Be concise, accurate, and grounded.",
@@ -691,42 +796,88 @@ async function runLiveLlmCall({ model, prompt, injectedContext, apiKey, baseUrl 
     .filter(Boolean)
     .join("\n");
 
+  const controller = new AbortController();
+  const timeoutMs = guardrails.per_request_timeout_ms || 30000;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
   const t0 = performance.now();
-  const res = await fetch(`${baseUrl.replace(/\/$/, "")}/chat/completions`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model,
-      temperature: 0,
-      max_tokens: 800,
-      messages: [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: prompt },
-      ],
-    }),
-  });
-  const wallMs = Math.round((performance.now() - t0) * 100) / 100;
-  if (!res.ok) {
-    throw new Error(`LLM HTTP ${res.status}`);
+  try {
+    const res = await fetchImpl(endpoint, {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        temperature: 0,
+        max_tokens: 800,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: prompt },
+        ],
+      }),
+    });
+    const wallMs = Math.round((performance.now() - t0) * 100) / 100;
+    if (!res.ok) throw new Error(`LLM HTTP ${res.status}`);
+    const data = await res.json();
+    const content = data?.choices?.[0]?.message?.content || "";
+    const usage = data?.usage || null;
+    if (!usage || typeof usage.prompt_tokens !== "number" || typeof usage.completion_tokens !== "number") {
+      throw new Error("LLM response missing real API usage token counts");
+    }
+    const inputTokens = usage.prompt_tokens;
+    const outputTokens = usage.completion_tokens;
+    const totalTokens = usage.total_tokens ?? inputTokens + outputTokens;
+    const pricing = guardrails.default_model_pricing_per_1m || { input_usd: 0.15, output_usd: 0.6 };
+    const costUsd =
+      Math.round(((inputTokens * pricing.input_usd + outputTokens * pricing.output_usd) / 1e6) * 1e6) / 1e6;
+
+    if (budgetState) {
+      budgetState.totalTokens += totalTokens;
+      budgetState.totalCostUsd += costUsd;
+    }
+
+    return {
+      answer: content,
+      wall_ms: wallMs,
+      input_tokens: inputTokens,
+      output_tokens: outputTokens,
+      total_tokens: totalTokens,
+      cost_usd: costUsd,
+      tool_calls: 0,
+    };
+  } finally {
+    clearTimeout(timer);
   }
-  const data = await res.json();
-  const content = data?.choices?.[0]?.message?.content || "";
-  const usage = data?.usage || {};
+}
+
+export function buildBlindBundle(entries, { generatedAt, pilotNotice }) {
   return {
-    answer: content,
-    wall_ms: wallMs,
-    input_tokens: usage.prompt_tokens ?? estimateTokens(systemPrompt + prompt),
-    output_tokens: usage.completion_tokens ?? estimateTokens(content),
-    total_tokens: usage.total_tokens ?? estimateTokens(systemPrompt + prompt + content),
-    tool_calls: 0,
+    bundle_version: "2.1.0",
+    generated_at: generatedAt,
+    pilot_notice: pilotNotice,
+    blind_notice:
+      "STRICTLY BLINDED: Contains ZERO arm identifiers, ZERO key mappings, ZERO context previews, and ZERO latency/token/cost telemetry.",
+    tasks: entries.map((e) => ({
+      task_id: e.task_id,
+      category: e.category,
+      memory_needed: e.memory_needed,
+      prompt: e.prompt,
+      rubric_anchors: e.rubric_anchors,
+      forbidden_future_facts: e.forbidden_future_facts,
+      candidates: {
+        X: e.candidates.X,
+        Y: e.candidates.Y,
+        Z: e.candidates.Z,
+      },
+    })),
   };
 }
 
-function shuffleArmsForTask() {
-  const arms = ["arm_a_no_memory", "arm_b_openviking", "arm_c_cortex_md"];
+function shuffleArmsForTask(armKeys) {
+  const arms = [...armKeys];
   for (let i = arms.length - 1; i > 0; i--) {
     const j = randomInt(0, i + 1);
     [arms[i], arms[j]] = [arms[j], arms[i]];
@@ -735,26 +886,28 @@ function shuffleArmsForTask() {
 }
 
 // ---------------------------------------------------------------------------
-// Metrics aggregation & gate evaluation
+// Metrics aggregation
 // ---------------------------------------------------------------------------
 
 function summarizeArm(records, armKey) {
-  const all = records.map((r) => r.arms[armKey]);
-  const memNeeded = records.filter((r) => r.memory_needed).map((r) => r.arms[armKey]);
-  const noMem = records.filter((r) => !r.memory_needed).map((r) => r.arms[armKey]);
+  const all = records.map((r) => r.arms[armKey]).filter(Boolean);
+  const memNeeded = records.filter((r) => r.memory_needed).map((r) => r.arms[armKey]).filter(Boolean);
+  const noMem = records.filter((r) => !r.memory_needed).map((r) => r.arms[armKey]).filter(Boolean);
 
   const latencies = all.map((a) => a.latency_ms);
   const tokensAll = all.map((a) => a.injected_tokens);
   const tokensMem = memNeeded.map((a) => a.injected_tokens);
   const tokensNoMem = noMem.map((a) => a.injected_tokens);
   const errors = all.filter((a) => !a.ok).length;
-  const evidenceHits = memNeeded.filter((a) => a.evidence_hit === true).length;
-  const irrelevantInjections = noMem.filter((a) => a.hits > 0).length;
+
+  const anchorFull = memNeeded.filter((a) => a.anchor_support?.overall === "full").length;
+  const anchorPartial = memNeeded.filter((a) => a.anchor_support?.overall === "partial").length;
+  const anchorNone = memNeeded.filter((a) => a.anchor_support?.overall === "none").length;
+
+  const nonEmptyNegativeControls = noMem.filter((a) => a.hits > 0).length;
   const leakViolations = all.reduce((s, a) => s + (a.leak_hits?.length || 0), 0);
   const vectorDegradations = all.filter((a) => a.vector_degraded === true).length;
-  const ovTemporalFiltered = all.reduce((s, a) => s + (a.temporal_filtered_count || 0), 0);
-  const ovKeywordFiltered = all.reduce((s, a) => s + (a.keyword_filtered_count || 0), 0);
-  const ovCrowdingTasks = records.filter((r) => r.arms[armKey].ov_crowding_risk === true).map((r) => r.id);
+  const ovPostCutoffDiag = all.reduce((s, a) => s + (a.post_cutoff_diagnostic_count || 0), 0);
 
   return {
     total_tasks: all.length,
@@ -768,35 +921,26 @@ function summarizeArm(records, armKey) {
     injected_tokens_avg: mean(tokensAll),
     memory_needed_15: {
       count: memNeeded.length,
-      hit_count: memNeeded.filter((a) => a.hits > 0).length,
-      evidence_hit_count: evidenceHits,
-      evidence_hit_rate: memNeeded.length ? Math.round((evidenceHits / memNeeded.length) * 10000) / 10000 : 0,
+      non_empty_injection_count: memNeeded.filter((a) => a.hits > 0).length,
+      injected_text_anchor_full: anchorFull,
+      injected_text_anchor_partial: anchorPartial,
+      injected_text_anchor_none: anchorNone,
       injected_tokens_median: median(tokensMem),
       injected_tokens_avg: mean(tokensMem),
     },
-    no_memory_interference_5: {
+    negative_controls_5: {
       count: noMem.length,
-      irrelevant_injection_count: irrelevantInjections,
-      irrelevant_injection_rate: noMem.length ? Math.round((irrelevantInjections / noMem.length) * 10000) / 10000 : 0,
-      wasted_tokens_median: median(tokensNoMem),
-      wasted_tokens_avg: mean(tokensNoMem),
+      non_empty_injection_count: nonEmptyNegativeControls,
+      non_empty_injection_rate: noMem.length
+        ? Math.round((nonEmptyNegativeControls / noMem.length) * 10000) / 10000
+        : 0,
+      note: "Non-empty injection rate only; actual distraction/interference severity requires Stage 1 blind grading and does NOT block baseline runs.",
+      injected_tokens_median: median(tokensNoMem),
+      injected_tokens_avg: mean(tokensNoMem),
     },
     vector_degradation_count: vectorDegradations,
     leak_violations: leakViolations,
-    ov_temporal_filtered_total: ovTemporalFiltered,
-    ov_keyword_filtered_total: ovKeywordFiltered,
-    ov_crowding_tasks: ovCrowdingTasks,
-  };
-}
-
-function evaluateGates(armSummary, gates) {
-  return {
-    p95_latency_pass: armSummary.latency_p95_ms <= gates.recall_p95_ms_max,
-    median_extra_tokens_pass: armSummary.injected_tokens_median <= gates.median_extra_tokens_max,
-    error_rate_pass: armSummary.error_rate < gates.error_rate_max,
-    irrelevant_injection_pass:
-      armSummary.no_memory_interference_5.irrelevant_injection_rate < gates.irrelevant_injection_rate_max,
-    zero_leak_pass: armSummary.leak_violations === 0,
+    ov_post_cutoff_diagnostic_total: ovPostCutoffDiag,
   };
 }
 
@@ -811,8 +955,17 @@ async function main() {
     ? suite.tasks.filter((t) => args.onlyTaskIds.has(t.id))
     : suite.tasks;
 
-  if (tasks.length === 0) {
-    throw new Error("No tasks selected.");
+  if (tasks.length === 0) throw new Error("No tasks selected.");
+
+  // Fail-closed outbound authorization check BEFORE doing any live work
+  if (args.mode === "live") {
+    assertOutboundAllowed({
+      url: `${(process.env.CORTEX_MD_LLM_URL || "https://openrouter.ai/api/v1").replace(/\/$/, "")}/chat/completions`,
+      allowlist: suite.outbound_guardrails?.llm_domain_allowlist || ["openrouter.ai"],
+      allowPrivateOutbound: args.allowPrivateOutbound,
+      isPrivateContext: true,
+      guardrails: suite.outbound_guardrails || {},
+    });
   }
 
   mkdirSync(args.outDir, { recursive: true });
@@ -820,37 +973,45 @@ async function main() {
   const { formatCortexContext } = await import(
     pathToFileURL(join(CORTEX_PLUGIN_SCRIPTS, "ab-recall.mjs")).href
   );
-  const runArmB = await createOpenVikingRunner();
+  const runArmB = args.skipOpenViking ? null : await createOpenVikingRunner();
 
-  // Build isolated git time-travel cortex-md stores keyed by as_of_ts
+  // Build isolated FROM-SCRATCH git time-travel cortex-md stores keyed by as_of_ts
   const storesByCutoff = new Map();
   try {
     for (const task of tasks) {
       if (!storesByCutoff.has(task.as_of_ts)) {
-        const store = await buildIsolatedCortexStore(
-          task.as_of_ts,
-          suite.global_forbidden_future_facts || [],
-        );
+        const store = await buildIsolatedCortexStore({
+          repoDir: CORTEX_LIVE_HOME,
+          asOfTs: task.as_of_ts,
+          globalForbiddenKeywords: suite.global_forbidden_future_facts || [],
+          embedMode: suite.production_recall_config.arm_c_cortex_md.embed_mode || "local",
+        });
+        if (!store.passedStrictIsolation) {
+          throw new Error(
+            `STRICT_ISOLATION_FAILED for as_of_ts=${task.as_of_ts}; aborting with 0 outbound calls: ${JSON.stringify(store.audit.leak_checks)}`,
+          );
+        }
         storesByCutoff.set(task.as_of_ts, store);
       }
     }
 
     const envSecrets = loadEnvFileQuiet(CORTEX_ENV_FILE);
-    const llmApiKey = process.env.CORTEX_MD_LLM_KEY || process.env.OPENROUTER_API_KEY || envSecrets.OPENROUTER_API_KEY || "";
+    const llmApiKey =
+      process.env.CORTEX_MD_LLM_KEY || process.env.OPENROUTER_API_KEY || envSecrets.OPENROUTER_API_KEY || "";
     const llmBaseUrl = process.env.CORTEX_MD_LLM_URL || "https://openrouter.ai/api/v1";
     if (args.mode === "live" && !llmApiKey) {
       throw new Error("--live requires OPENROUTER_API_KEY or CORTEX_MD_LLM_KEY");
     }
 
+    const budgetState = { runStartedAtMs: Date.now(), totalTokens: 0, totalCostUsd: 0 };
     const records = [];
-    const blindBundle = [];
+    const blindEntries = [];
     const blindKey = [];
     const telemetryMeta = [];
 
     for (const task of tasks) {
       const store = storesByCutoff.get(task.as_of_ts);
 
-      // Arm A: No-Memory
       const armA = {
         ok: true,
         error: null,
@@ -860,19 +1021,11 @@ async function main() {
         injected_tokens: 0,
         injected_chars: 0,
         recalled_ids: [],
-        evidence_hit: task.memory_needed ? false : null,
+        anchor_support: evaluateAnchorSupport(task, ""),
         leak_hits: [],
         formatted_context: "",
       };
 
-      // Arm B: OpenViking
-      const armB = await runArmB({
-        task,
-        prodCfg: suite.production_recall_config.arm_b_openviking,
-        globalForbiddenKeywords: suite.global_forbidden_future_facts || [],
-      });
-
-      // Arm C: cortex-md (isolated time-travel store)
       const armC = await runArmCCortex({
         task,
         store,
@@ -880,10 +1033,19 @@ async function main() {
         formatCortexContext,
       });
 
-      const comparisonTier =
-        armB.ov_crowding_risk || armC.leak_hits.length > 0
-          ? "non_strict_ov_caveat"
-          : "strict_primary_comparison";
+      // Fail-closed strict gate: if Arm C retrieval fails or leaks, abort immediately BEFORE any LLM outbound
+      if (!armC.ok || armC.leak_hits.length > 0) {
+        throw new Error(
+          `STRICT_ARM_C_FAILED on task=${task.id} (ok=${armC.ok}, leaks=${armC.leak_hits.length}); aborting with 0 LLM outbound calls`,
+        );
+      }
+
+      const armB = runArmB
+        ? await runArmB({
+            task,
+            prodCfg: suite.production_recall_config.arm_b_openviking,
+          })
+        : null;
 
       const rec = {
         id: task.id,
@@ -892,32 +1054,38 @@ async function main() {
         as_of_ts: task.as_of_ts,
         fixed_domain: task.fixed_domain,
         ov_peer_id: task.ov_peer_id,
-        comparison_tier: comparisonTier,
+        strict_paired_ac: true,
+        ov_comparison_group: "non_strict_ov_observation",
         arms: {
           arm_a_no_memory: armA,
-          arm_b_openviking: armB,
+          ...(armB ? { arm_b_openviking: armB } : {}),
           arm_c_cortex_md: armC,
         },
       };
 
       if (args.mode === "live") {
+        const activeArms = Object.keys(rec.arms);
         const llmResults = {};
-        for (const [armName, armData] of Object.entries(rec.arms)) {
+        for (const armName of activeArms) {
           llmResults[armName] = await runLiveLlmCall({
             model: args.model,
             prompt: task.prompt,
-            injectedContext: armData.formatted_context,
+            injectedContext: rec.arms[armName].formatted_context,
             apiKey: llmApiKey,
             baseUrl: llmBaseUrl,
+            allowPrivateOutbound: args.allowPrivateOutbound,
+            guardrails: suite.outbound_guardrails || {},
+            budgetState,
           });
         }
-        const perm = shuffleArmsForTask();
-        blindBundle.push({
+        const perm = shuffleArmsForTask(activeArms);
+        blindEntries.push({
           task_id: task.id,
           category: task.category,
           memory_needed: task.memory_needed,
           prompt: task.prompt,
           rubric_anchors: task.rubric_anchors,
+          forbidden_future_facts: task.forbidden_future_facts,
           candidates: {
             X: llmResults[perm.X].answer,
             Y: llmResults[perm.Y].answer,
@@ -927,20 +1095,25 @@ async function main() {
         blindKey.push({ task_id: task.id, mapping: perm });
         telemetryMeta.push({
           task_id: task.id,
-          comparison_tier: comparisonTier,
+          category: task.category,
+          memory_needed: task.memory_needed,
+          strict_paired_ac: true,
+          ov_comparison_group: "non_strict_ov_observation",
           model: args.model,
           arms: Object.fromEntries(
-            Object.entries(rec.arms).map(([k, v]) => [
+            activeArms.map((k) => [
               k,
               {
-                recall_latency_ms: v.latency_ms,
-                injected_tokens: v.injected_tokens,
-                hits: v.hits,
-                vector_degraded: Boolean(v.vector_degraded),
-                wall_ms: llmResults[k].wall_ms,
-                input_tokens: llmResults[k].input_tokens,
-                output_tokens: llmResults[k].output_tokens,
-                total_tokens: llmResults[k].total_tokens,
+                recall_latency_ms: rec.arms[k].latency_ms,
+                llm_wall_ms: llmResults[k].wall_ms,
+                end_to_end_ms: Math.round((rec.arms[k].latency_ms + llmResults[k].wall_ms) * 100) / 100,
+                injected_tokens_tiktoken: rec.arms[k].injected_tokens,
+                hits: rec.arms[k].hits,
+                vector_degraded: Boolean(rec.arms[k].vector_degraded),
+                api_input_tokens: llmResults[k].input_tokens,
+                api_output_tokens: llmResults[k].output_tokens,
+                api_total_tokens: llmResults[k].total_tokens,
+                cost_usd: llmResults[k].cost_usd,
                 tool_calls: llmResults[k].tool_calls,
               },
             ]),
@@ -948,7 +1121,6 @@ async function main() {
         });
       }
 
-      // Strip full formatted_context from compact summary record (keep preview only)
       for (const armObj of Object.values(rec.arms)) {
         armObj.context_preview = (armObj.formatted_context || "").slice(0, 220);
         delete armObj.formatted_context;
@@ -956,24 +1128,26 @@ async function main() {
       records.push(rec);
     }
 
+    const generatedAt = new Date().toISOString();
     const summary = {
-      generated_at: new Date().toISOString(),
+      generated_at: generatedAt,
       mode: args.mode,
+      tokenizer: suite.tokenizer,
       pilot_notice: suite.pilot_notice,
       task_count: records.length,
-      strict_primary_count: records.filter((r) => r.comparison_tier === "strict_primary_comparison").length,
-      non_strict_ov_caveat_count: records.filter((r) => r.comparison_tier === "non_strict_ov_caveat").length,
+      comparison_stratification: {
+        strict_paired_ac_count: records.length,
+        strict_paired_ov_count: 0,
+        non_strict_ov_observation_count: runArmB ? records.length : 0,
+        note: "Arm A vs Arm C is strictly time-traveled & rebuilt from scratch (20/20). Live OpenViking cannot prove historical snapshot integrity and is reported separately as non_strict_ov_observation (0/20 strict).",
+      },
       time_travel_audits: Object.fromEntries(
         [...storesByCutoff.entries()].map(([ts, st]) => [ts, st.audit]),
       ),
       arms: {
         arm_a_no_memory: summarizeArm(records, "arm_a_no_memory"),
-        arm_b_openviking: summarizeArm(records, "arm_b_openviking"),
+        ...(runArmB ? { arm_b_openviking: summarizeArm(records, "arm_b_openviking") } : {}),
         arm_c_cortex_md: summarizeArm(records, "arm_c_cortex_md"),
-      },
-      gate_checks: {
-        arm_b_openviking: evaluateGates(summarizeArm(records, "arm_b_openviking"), suite.acceptance_gates),
-        arm_c_cortex_md: evaluateGates(summarizeArm(records, "arm_c_cortex_md"), suite.acceptance_gates),
       },
       tasks: records,
     };
@@ -984,46 +1158,53 @@ async function main() {
     if (args.mode === "live") {
       writeFileSync(
         join(args.outDir, "blind_bundle.json"),
-        JSON.stringify({ generated_at: summary.generated_at, pilot_notice: suite.pilot_notice, tasks: blindBundle }, null, 2) + "\n",
+        JSON.stringify(buildBlindBundle(blindEntries, { generatedAt, pilotNotice: suite.pilot_notice }), null, 2) +
+          "\n",
         "utf-8",
       );
       writeFileSync(
         join(args.outDir, "blind_key.json"),
-        JSON.stringify({ generated_at: summary.generated_at, keys: blindKey }, null, 2) + "\n",
+        JSON.stringify({ generated_at: generatedAt, keys: blindKey }, null, 2) + "\n",
         "utf-8",
       );
       writeFileSync(
         join(args.outDir, "telemetry_meta.json"),
-        JSON.stringify({ generated_at: summary.generated_at, model: args.model, tasks: telemetryMeta }, null, 2) + "\n",
+        JSON.stringify({ generated_at: generatedAt, model: args.model, tasks: telemetryMeta }, null, 2) + "\n",
         "utf-8",
       );
     }
 
-    // Concise console summary
-    console.log(JSON.stringify({
-      mode: args.mode,
-      out_file: summaryFile,
-      task_count: summary.task_count,
-      strict_primary_count: summary.strict_primary_count,
-      non_strict_ov_caveat_count: summary.non_strict_ov_caveat_count,
-      arm_b: summary.arms.arm_b_openviking,
-      arm_c: summary.arms.arm_c_cortex_md,
-      gate_checks: summary.gate_checks,
-    }, null, 2));
+    console.log(
+      JSON.stringify(
+        {
+          mode: args.mode,
+          tokenizer: suite.tokenizer,
+          out_file: summaryFile,
+          comparison_stratification: summary.comparison_stratification,
+          arm_b: summary.arms.arm_b_openviking || null,
+          arm_c: summary.arms.arm_c_cortex_md,
+        },
+        null,
+        2,
+      ),
+    );
   } finally {
     if (!args.keepTemp) {
       for (const store of storesByCutoff.values()) {
         try {
           rmSync(store.tempDir, { recursive: true, force: true });
         } catch {
-          // ignore cleanup failure
+          // ignore
         }
       }
     }
   }
 }
 
-main().catch((err) => {
-  console.error(`[run_eval] FATAL: ${err?.message || err}`);
-  process.exit(1);
-});
+const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  main().catch((err) => {
+    console.error(`[run_eval] FATAL: ${err?.message || err}`);
+    process.exit(1);
+  });
+}
