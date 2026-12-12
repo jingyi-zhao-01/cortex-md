@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.8.0] - 2026-12-12
+
+### Added
+- **Hard Vector Retrieval Timeout & Graceful BM25 Fallback**: Added configurable `recall.vector_timeout_ms` (default `900` ms, overrideable via `config.json` or `CORTEX_MD_VECTOR_TIMEOUT_MS`). On remote embedding timeout or HTTP/network error, `recall` degrades cleanly to pure BM25 results instead of failing, records `vector_degraded` and `vector_fallback_reason` in recall events/stats, and exposes `vector_degraded_count` and `vector_degraded_rate` in `cortex-md audit` / `context_audit`.
+- **Recall Disclosure Tier Cap (`max_tier`)**: Added `max_tier` (`l0` | `l1` | `l2`, default `l2`) across `cortex-algo` (`AssembleRequest::max_tier`), `cortex-cli` (`--max-tier`, `recall.max_tier` in `config.json`, `CORTEX_MD_MAX_TIER`), and MCP `context_recall(max_tier=...)` so automated hooks can strictly cap disclosure at L1 without emitting L2 bodies.
+- **Step 1 Pre-Fix Baseline Report**: Saved frozen live A/B and observability baseline under `benchmarks/reports/2026-12-12-step1-pre-fix-baseline.md`.
+
 ### Added
 - **Hard Vector Retrieval Timeout & Graceful BM25 Fallback**: Added configurable `recall.vector_timeout_ms` (default `900` ms, overrideable via `config.json` or `CORTEX_MD_VECTOR_TIMEOUT_MS`) with graceful BM25 degradation and `vector_degraded` / `vector_fallback_reason` / `vector_degraded_count` / `vector_degraded_rate` telemetry in recall events and `cortex-md audit` / `context_audit`.
 - **Recall Disclosure Tier Cap (`max_tier`)**: Added `max_tier` (`l0` | `l1` | `l2`, default `l2`) across `cortex-algo`, CLI (`--max-tier`), `config.json` (`recall.max_tier`), `CORTEX_MD_MAX_TIER`, and MCP `context_recall`.
