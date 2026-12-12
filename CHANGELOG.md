@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.9.8] - 2026-12-12
+
+### Fixed
+- **eval**: pin Cohere ZDR routing and sanitize failure telemetry
+
 ## [v0.9.7] - 2026-12-12
 
 ### Fixed
