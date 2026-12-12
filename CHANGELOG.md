@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.9.9] - 2026-12-12
+
+### Changed
+- **eval**: publish Step 2 live A/C unblinded benchmark report
+
 ## [v0.9.8] - 2026-12-12
 
 ### Fixed
