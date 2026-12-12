@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.9.4] - 2026-12-12
+
+### Changed
+- **benchmarks**: add external frozen digest binding, restore 0-request integration tests, update OpenRouter pricing, and add owner A/C authorization brief
+
 ## [v0.9.3] - 2026-12-12
 
 ### Fixed
