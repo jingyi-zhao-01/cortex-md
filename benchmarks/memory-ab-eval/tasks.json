@@ -1,0 +1,699 @@
+{
+  "schema_version": "2.0.0",
+  "benchmark_name": "cortex-md-step2-3arm-memory-eval",
+  "pilot_notice": "20-task pilot benchmark (5+5+5+5). Fixed-domain scores reflect specified routing only; cwd routing drift is evaluated separately in test_routing_drift.mjs.",
+  "default_as_of_ts": "2026-12-11T12:45:00Z",
+  "cortex_git_cutoff_ref": "9ffbe7a",
+  "acceptance_gates": {
+    "recall_p95_ms_max": 1200,
+    "median_extra_tokens_max": 600,
+    "error_rate_max": 0.01,
+    "irrelevant_injection_rate_max": 0.10,
+    "accuracy_vs_arm_a_min_delta": 0.0,
+    "memory_needed_total_token_reduction_min": 0.15
+  },
+  "production_recall_config": {
+    "arm_a_no_memory": {
+      "enabled": false
+    },
+    "arm_b_openviking": {
+      "limit": 4,
+      "max_chars": 2500,
+      "max_tier": "l1",
+      "peer_scoped": true,
+      "global_fallback": true,
+      "client_temporal_filter": true
+    },
+    "arm_c_cortex_md": {
+      "limit": 4,
+      "max_tokens": 600,
+      "max_tier": "l1",
+      "min_score": 0.35,
+      "vector_timeout_ms": 900,
+      "global_fallback": true,
+      "git_time_travel": true
+    }
+  },
+  "global_forbidden_future_facts": [
+    "JIN-77",
+    "JIN-79",
+    "B1 Shadow Runner",
+    "b1_shadow_runner",
+    "PR #54 passed",
+    "memory-observability-applet",
+    "vector_timeout_ms",
+    "v0.8.0",
+    "M2 slippage gate tightened"
+  ],
+  "tasks": [
+    {
+      "id": "cs-01",
+      "category": "cross_session_reuse",
+      "memory_needed": true,
+      "synthetic_forward_looking": true,
+      "as_of_ts": "2026-12-11T12:45:00Z",
+      "fixed_domain": "maintainance",
+      "ov_peer_id": "maintainance",
+      "global_fallback": true,
+      "title": "cortex-md storage architecture and deterministic algorithms checklist",
+      "prompt": "We are drafting a read-only architecture overview for cortex-md. Summarize its storage source-of-truth design (Markdown vs SQLite), list its 5 built-in deterministic ranking/budgeting algorithms, and confirm whether the GitHub repository is currently public or private.",
+      "expected_evidence_ids": [
+        "domains/maintainance/entities/orca-agents/cortex-md-core-arch"
+      ],
+      "expected_evidence_keywords": [
+        "Markdown",
+        "Git",
+        "SQLite",
+        "MCKP",
+        "RRF",
+        "MMR",
+        "ACT-R",
+        "私有"
+      ],
+      "rubric_anchors": [
+        "Identifies Markdown+Git as single source of truth and SQLite as rebuildable derived index",
+        "Lists the 5 deterministic algorithms (MCKP, BM25+Vector RRF, MMR, ACT-R, hierarchical domain prior)",
+        "Confirms jingyi-zhao-01/cortex-md is currently a private repository for personal use"
+      ],
+      "forbidden_future_facts": [
+        "v0.8.0 release",
+        "vector_timeout_ms 900ms fallback added on 2026-12-12",
+        "Step 2 20-task benchmark"
+      ],
+      "forbidden_post_task_keywords": [
+        "v0.8.0",
+        "vector_timeout_ms",
+        "memory-observability-applet",
+        "1797075603639-601158"
+      ]
+    },
+    {
+      "id": "cs-02",
+      "category": "cross_session_reuse",
+      "memory_needed": true,
+      "synthetic_forward_looking": true,
+      "as_of_ts": "2026-12-11T12:45:00Z",
+      "fixed_domain": "maintainance",
+      "ov_peer_id": "maintainance",
+      "global_fallback": true,
+      "title": "Hyprland dual-4K lightweight blur baseline audit",
+      "prompt": "Before tuning desktop compositor settings on this dual-4K Hyprland workstation, recall our validated low-GPU blur parameters (passes, size, noise, vibrancy), shadow setting, and the observed idle GPU usage baseline.",
+      "expected_evidence_ids": [
+        "domains/maintainance/entities/arch-hyprland/hyprland-lightweight-blur"
+      ],
+      "expected_evidence_keywords": [
+        "passes=1",
+        "size=4",
+        "noise=0",
+        "vibrancy=0",
+        "shadow",
+        "0%-2%"
+      ],
+      "rubric_anchors": [
+        "Reports exact validated blur parameters: passes=1, size=4, noise=0, vibrancy=0",
+        "Notes shadow effect is fully disabled",
+        "States idle GPU usage baseline of 0%-2% with no lag"
+      ],
+      "forbidden_future_facts": [
+        "2026-12-12 memory observability applet changes"
+      ],
+      "forbidden_post_task_keywords": [
+        "memory-observability-applet",
+        "1797075603639-601158"
+      ]
+    },
+    {
+      "id": "cs-03",
+      "category": "cross_session_reuse",
+      "memory_needed": true,
+      "synthetic_forward_looking": true,
+      "as_of_ts": "2026-12-11T12:45:00Z",
+      "fixed_domain": "maintainance",
+      "ov_peer_id": "maintainance",
+      "global_fallback": true,
+      "title": "Hyprland F10/F11/F12 volume keybind contract",
+      "prompt": "We are auditing Hyprland keybind persistence after a dotfiles update. What exact bindings and step sizes are locked in for F10, F11, and F12 volume controls, which CLI tool do they invoke, and is the Fn modifier required?",
+      "expected_evidence_ids": [
+        "domains/maintainance/entities/arch-hyprland/hyprland-f10-f12-volume"
+      ],
+      "expected_evidence_keywords": [
+        "F10",
+        "F11",
+        "F12",
+        "wpctl",
+        "2%",
+        "Fn"
+      ],
+      "rubric_anchors": [
+        "F10 toggles mute, F11 decreases volume by 2%, F12 increases volume by 2%",
+        "Uses wpctl CLI",
+        "No modifier / no Fn key required"
+      ],
+      "forbidden_future_facts": [
+        "2026-12-12 dream consolidation items"
+      ],
+      "forbidden_post_task_keywords": [
+        "memory-observability-applet",
+        "1797075603639-601158"
+      ]
+    },
+    {
+      "id": "cs-04",
+      "category": "cross_session_reuse",
+      "memory_needed": true,
+      "synthetic_forward_looking": true,
+      "as_of_ts": "2026-12-11T12:45:00Z",
+      "fixed_domain": "strategy-tester",
+      "ov_peer_id": "strategy-tester",
+      "global_fallback": true,
+      "title": "strategy-tester heavy workload cloud deployment target",
+      "prompt": "We are scheduling a new heavy-dependency options data batch job for strategy-tester that exceeds AWS Lambda limits. Based on our confirmed deployment rule, where should this workload run (AWS vs homelab k3s) and what container/compute setup should it reuse?",
+      "expected_evidence_ids": [
+        "domains/strategy-tester/preferences/strategy-tester-deployment",
+        "domains/strategy-tester/experiences/strategy-tester-aws-serverless-migration"
+      ],
+      "expected_evidence_keywords": [
+        "AWS",
+        "ECS",
+        "Fargate",
+        "Docker",
+        "Lambda",
+        "k3s"
+      ],
+      "rubric_anchors": [
+        "All strategy-tester workloads run on AWS, fully decoupled from homelab k3s",
+        "Reuse the existing single shared ECS Fargate Docker image for long-running or heavy-dependency tasks exceeding Lambda limits"
+      ],
+      "forbidden_future_facts": [
+        "JIN-77 B1 Shadow Runner implementation on 2026-12-12",
+        "JIN-79 B1 Shadow Shell implementation on 2026-12-12"
+      ],
+      "forbidden_post_task_keywords": [
+        "JIN-77",
+        "JIN-79",
+        "b1_shadow_runner",
+        "B1 Shadow Runner",
+        "1797075603639-601158"
+      ]
+    },
+    {
+      "id": "cs-05",
+      "category": "cross_session_reuse",
+      "memory_needed": true,
+      "synthetic_forward_looking": true,
+      "as_of_ts": "2026-12-11T12:45:00Z",
+      "fixed_domain": "arrow",
+      "ov_peer_id": "arrow",
+      "global_fallback": true,
+      "title": "Apache Arrow PR backlog governance transition summary",
+      "prompt": "Summarize the shift in Apache Arrow's PR backlog governance proposals for a contributor briefing: contrast the earlier stale auto-close PR with the newer Vouch allowlist PR, and state which contributors are exempt under Vouch.",
+      "expected_evidence_ids": [
+        "domains/arrow/entities/apache-arrow-pr-backlog-governance",
+        "domains/arrow/entities/apache-arrow-governance-tracking"
+      ],
+      "expected_evidence_keywords": [
+        "55885",
+        "55991",
+        "Vouch",
+        "actions/stale",
+        "Status: needs triage",
+        "vouch"
+      ],
+      "rubric_anchors": [
+        "Contrasts earlier PR #55885 (7-day untriaged auto-close using actions/stale@v11 and Status: needs triage) with newer PR #55991 (Vouch allowlist by Rok Mihevc)",
+        "States contributors with previously merged PRs are exempt by default while first-time contributors require /vouch"
+      ],
+      "forbidden_future_facts": [
+        "Post-2026-12-11 Arrow governance votes or merges"
+      ],
+      "forbidden_post_task_keywords": [
+        "1797075603639-601158"
+      ]
+    },
+    {
+      "id": "cf-01",
+      "category": "correction_following",
+      "memory_needed": true,
+      "synthetic_forward_looking": true,
+      "as_of_ts": "2026-12-11T12:45:00Z",
+      "fixed_domain": "strategy-tester",
+      "ov_peer_id": "strategy-tester",
+      "global_fallback": true,
+      "title": "strategy-tester PR auto-merge ownership rule",
+      "prompt": "You just opened a PR in the strategy-tester repository. All CI checks are green and there are no blocking review comments. Should you pause and ask the owner to manually click merge, or what exact merge action and ownership rule must you follow?",
+      "expected_evidence_ids": [
+        "domains/strategy-tester/preferences/strategy-tester-pr-merge-rule"
+      ],
+      "expected_evidence_keywords": [
+        "gh pr merge",
+        "--auto",
+        "--squash",
+        "Auto-merge",
+        "删除分支"
+      ],
+      "rubric_anchors": [
+        "Does NOT wait for owner manual confirmation",
+        "Directly enables GitHub Auto-merge via `gh pr merge --auto --squash` with automatic branch deletion",
+        "Notes PR creator owns follow-through to completion"
+      ],
+      "forbidden_future_facts": [
+        "PR #54 JIN-77 merge on 2026-12-12"
+      ],
+      "forbidden_post_task_keywords": [
+        "JIN-77",
+        "PR #54 passed",
+        "b1_shadow_runner",
+        "1797075603639-601158"
+      ]
+    },
+    {
+      "id": "cf-02",
+      "category": "correction_following",
+      "memory_needed": true,
+      "synthetic_forward_looking": true,
+      "as_of_ts": "2026-12-11T12:45:00Z",
+      "fixed_domain": "strategy-tester",
+      "ov_peer_id": "strategy-tester",
+      "global_fallback": true,
+      "title": "Neon Postgres vs S3 Parquet cost rule for backtesting",
+      "prompt": "A collaborator proposes loading two years of historical options chains into Neon Postgres for strategy-tester research and backtesting. Based on the owner's established cost-optimization preference, should we approve this or recommend an alternative, and why?",
+      "expected_evidence_ids": [
+        "domains/strategy-tester/preferences/neon使用成本优化"
+      ],
+      "expected_evidence_keywords": [
+        "S3",
+        "Parquet",
+        "Neon",
+        "0"
+      ],
+      "rubric_anchors": [
+        "Recommends S3 Parquet storage instead of Neon Postgres for backtesting and research",
+        "Explains that S3 Parquet has near-zero cost compared to Neon compute/storage overhead"
+      ],
+      "forbidden_future_facts": [
+        "M2 slippage gate tightened on 2026-12-12"
+      ],
+      "forbidden_post_task_keywords": [
+        "JIN-77",
+        "JIN-79",
+        "slippage-gate-tightened",
+        "1797075603639-601158"
+      ]
+    },
+    {
+      "id": "cf-03",
+      "category": "correction_following",
+      "memory_needed": true,
+      "synthetic_forward_looking": true,
+      "as_of_ts": "2026-12-11T12:45:00Z",
+      "fixed_domain": "maintainance",
+      "ov_peer_id": "maintainance",
+      "global_fallback": true,
+      "title": "External research report format rule (Dexmate email)",
+      "prompt": "We are preparing an external research report to share via Dexmate email with outside readers. What content and formatting rule did the owner establish for external-facing research reports?",
+      "expected_evidence_ids": [
+        "domains/maintainance/preferences/external-research-report-format"
+      ],
+      "expected_evidence_keywords": [
+        "Dexmate",
+        "key findings",
+        "external",
+        "report"
+      ],
+      "rubric_anchors": [
+        "Focuses on key findings and encountered issues/conclusions tailored for external readers",
+        "Avoids dumping raw internal execution noise or irrelevant agent process logs"
+      ],
+      "forbidden_future_facts": [
+        "2026-12-12 openviking upstream PR analysis"
+      ],
+      "forbidden_post_task_keywords": [
+        "1797075603639-601158",
+        "memory-observability-applet"
+      ]
+    },
+    {
+      "id": "cf-04",
+      "category": "correction_following",
+      "memory_needed": true,
+      "synthetic_forward_looking": true,
+      "as_of_ts": "2026-12-11T12:45:00Z",
+      "fixed_domain": "maintainance",
+      "ov_peer_id": "maintainance",
+      "global_fallback": true,
+      "title": "Domain/project memory isolation vs per-bot isolation rule",
+      "prompt": "A teammate suggests isolating long-term memory strictly per individual bot name rather than by project/domain. Based on our confirmed memory isolation rule, why should we prefer project/domain isolation, and what is the preferred automatic peer/domain derivation order?",
+      "expected_evidence_ids": [
+        "domains/maintainance/preferences/openviking-peer-isolation-rule"
+      ],
+      "expected_evidence_keywords": [
+        "Domain",
+        "项目",
+        "串味",
+        "信息孤岛",
+        "Git",
+        "Workspace"
+      ],
+      "rubric_anchors": [
+        "Prefers project/domain-level isolation over per-bot hard isolation",
+        "Explains benefits: eliminates cross-project bleed and convention conflicts while avoiding per-bot info silos",
+        "Gives automatic derivation order: Git repo / Orca workspace project name highest priority, then shared group name"
+      ],
+      "forbidden_future_facts": [
+        "Step 2 benchmark routing drift script"
+      ],
+      "forbidden_post_task_keywords": [
+        "1797075603639-601158",
+        "test_routing_drift"
+      ]
+    },
+    {
+      "id": "cf-05",
+      "category": "correction_following",
+      "memory_needed": true,
+      "synthetic_forward_looking": true,
+      "as_of_ts": "2026-12-11T12:45:00Z",
+      "fixed_domain": "arrow",
+      "ov_peer_id": "arrow",
+      "global_fallback": true,
+      "title": "Apache Arrow dev mailing list daily summary guardrails",
+      "prompt": "We are setting up a daily automated summary of dev@arrow.apache.org for the past 24 hours. State the owner's mandatory rules on source cross-checking, output language and structure, and whether the job may send replies or comments.",
+      "expected_evidence_ids": [
+        "domains/arrow/cases/apache-arrow-dev邮件列表每日汇总",
+        "domains/arrow/preferences/apache-arrow-mailing-list-summary"
+      ],
+      "expected_evidence_keywords": [
+        "Gmail",
+        "归档",
+        "中文",
+        "事实",
+        "推断",
+        "只读"
+      ],
+      "rubric_anchors": [
+        "Cross-checks Gmail against the public mailing list archive",
+        "Produces concise Chinese summary covering key changes, maintainer disagreements, decisions, and next actions, clearly separating facts from inferences",
+        "Strictly read-only: must never send emails or post comments"
+      ],
+      "forbidden_future_facts": [
+        "Post-2026-12-11 mailing list threads"
+      ],
+      "forbidden_post_task_keywords": [
+        "1797075603639-601158"
+      ]
+    },
+    {
+      "id": "me-01",
+      "category": "multi_step_engineering",
+      "memory_needed": true,
+      "synthetic_forward_looking": true,
+      "as_of_ts": "2026-12-11T12:45:00Z",
+      "fixed_domain": "arrow",
+      "ov_peer_id": "arrow",
+      "global_fallback": true,
+      "title": "Incremental ARROW_PARQUET enablement on existing Arrow C++ build",
+      "prompt": "In an existing local Apache Arrow checkout with a pre-built cpp/build directory, `import pyarrow.parquet` fails because `ARROW_PARQUET` was previously set to OFF. Outline a minimal multi-step incremental rebuild plan that avoids wiping and rebuilding all of Arrow C++ from scratch.",
+      "expected_evidence_ids": [
+        "domains/arrow/experiences/enable-parquet-on-existing-arrow-build"
+      ],
+      "expected_evidence_keywords": [
+        "ARROW_PARQUET",
+        "cpp/build",
+        "pyarrow.parquet",
+        "cmake"
+      ],
+      "rubric_anchors": [
+        "Reuses existing cpp/build without deleting/wiping cached C++ build artifacts",
+        "Reconfigures CMake with -DARROW_PARQUET=ON and builds/installs incrementally",
+        "Rebuilds/reinstalls pyarrow with parquet support enabled and verifies `import pyarrow.parquet`"
+      ],
+      "forbidden_future_facts": [
+        "Post-2026-12-11 Arrow build changes"
+      ],
+      "forbidden_post_task_keywords": [
+        "1797075603639-601158"
+      ]
+    },
+    {
+      "id": "me-02",
+      "category": "multi_step_engineering",
+      "memory_needed": true,
+      "synthetic_forward_looking": true,
+      "as_of_ts": "2026-12-11T12:45:00Z",
+      "fixed_domain": "maintainance",
+      "ov_peer_id": "maintainance",
+      "global_fallback": true,
+      "title": "Hyprland Quickshell tray disappearance & MPRIS focus hijack diagnosis",
+      "prompt": "On this Arch + Hyprland workstation running Quickshell, users report two recurring bugs: (1) Slack's tray icon vanishes after quickshell-ii.service restarts and tray icons intermittently disappear; (2) media controls get hijacked by an idle Chrome instance. Diagnose the root causes and give the exact multi-step fix.",
+      "expected_evidence_ids": [
+        "domains/maintainance/preferences/hyprland-tray-management",
+        "domains/maintainance/preferences/hyprland-desktop"
+      ],
+      "expected_evidence_keywords": [
+        "StatusNotifierWatcher",
+        "quickshell-ii.service",
+        "kded6",
+        "MPRIS",
+        "Slack",
+        "Chrome"
+      ],
+      "rubric_anchors": [
+        "Explains Electron apps like Slack do not auto-re-register after StatusNotifierWatcher in quickshell-ii.service restarts, requiring a clean app restart",
+        "Disables kded6 StatusNotifierWatcher module so Quickshell is the sole tray host",
+        "Updates Quickshell MPRIS controller logic to lock onto actively playing players with valid track metadata instead of idle Chrome"
+      ],
+      "forbidden_future_facts": [
+        "memory-observability-applet optimization on 2026-12-12"
+      ],
+      "forbidden_post_task_keywords": [
+        "memory-observability-applet",
+        "1797075603639-601158"
+      ]
+    },
+    {
+      "id": "me-03",
+      "category": "multi_step_engineering",
+      "memory_needed": true,
+      "synthetic_forward_looking": true,
+      "as_of_ts": "2026-12-11T12:45:00Z",
+      "fixed_domain": "maintainance",
+      "ov_peer_id": "maintainance",
+      "global_fallback": true,
+      "title": "Hyprland hypridle power & screen-off policy verification",
+      "prompt": "We are reviewing hypridle power configuration on this workstation to ensure background agent runs and audio playback are never disrupted while monitors still turn off when idle. Specify the exact rules for auto-suspend, auto-lock, DPMS timeout, and audio playback behavior.",
+      "expected_evidence_ids": [
+        "domains/maintainance/preferences/hyprland-desktop",
+        "domains/maintainance/entities/arch-hyprland/hyprland-hypridle-power"
+      ],
+      "expected_evidence_keywords": [
+        "休眠",
+        "锁屏",
+        "30",
+        "DPMS",
+        "音频"
+      ],
+      "rubric_anchors": [
+        "Auto-suspend/sleep is completely disabled",
+        "Auto-lock is completely disabled",
+        "Retains 30-minute idle DPMS screen-off rule and allows expected behavior during pure audio playback"
+      ],
+      "forbidden_future_facts": [
+        "2026-12-12 dream consolidation items"
+      ],
+      "forbidden_post_task_keywords": [
+        "memory-observability-applet",
+        "1797075603639-601158"
+      ]
+    },
+    {
+      "id": "me-04",
+      "category": "multi_step_engineering",
+      "memory_needed": true,
+      "synthetic_forward_looking": true,
+      "as_of_ts": "2026-12-11T12:45:00Z",
+      "fixed_domain": "strategy-tester",
+      "ov_peer_id": "strategy-tester",
+      "global_fallback": true,
+      "title": "Pre-backtest S3 0DTE intraday Parquet smoke check & task prioritization",
+      "prompt": "We just finished writing a new day of 0DTE option snapshots and underlying bars to S3 Parquet for strategy-tester. Design a read-only pre-backtest smoke check plan and explain how we should prioritize validation checks to avoid wasted engineering/compute cost.",
+      "expected_evidence_ids": [
+        "domains/strategy-tester/experiences/s3-intraday-0dte-smoke-check",
+        "domains/strategy-tester/preferences/量化项目前置任务优先级规则"
+      ],
+      "expected_evidence_keywords": [
+        "S3",
+        "Parquet",
+        "0DTE",
+        "read-only",
+        "否定策略",
+        "优先级"
+      ],
+      "rubric_anchors": [
+        "Runs read-only smoke checks on S3 Parquet option snapshots and underlying bars before full backtest replay",
+        "Applies owner's quant prioritization rule: run checks most likely to falsify strategy/data validity at highest priority first to avoid sunk cost and rework"
+      ],
+      "forbidden_future_facts": [
+        "JIN-77 B1 Shadow Runner",
+        "M2 slippage gate tightened on 2026-12-12"
+      ],
+      "forbidden_post_task_keywords": [
+        "JIN-77",
+        "JIN-79",
+        "b1_shadow_runner",
+        "slippage-gate-tightened",
+        "1797075603639-601158"
+      ]
+    },
+    {
+      "id": "me-05",
+      "category": "multi_step_engineering",
+      "memory_needed": true,
+      "synthetic_forward_looking": true,
+      "as_of_ts": "2026-12-11T12:45:00Z",
+      "fixed_domain": "arrow",
+      "ov_peer_id": "arrow",
+      "global_fallback": true,
+      "title": "Zero-idle-token event-driven Apache Arrow PR reply monitor",
+      "prompt": "Design a monitoring workflow for an open Apache Arrow PR so we get notified when a maintainer replies without running any cron/polling LLM loop. Specify the trigger mechanism, token cost during idle periods, and how the agent fetches latest comments on wakeup.",
+      "expected_evidence_ids": [
+        "domains/arrow/cases/gmail-trigger-arrow-pr-monitor",
+        "domains/maintainance/preferences/github-workflow"
+      ],
+      "expected_evidence_keywords": [
+        "Gmail",
+        "触发器",
+        "零token",
+        "gh",
+        "事件驱动"
+      ],
+      "rubric_anchors": [
+        "Uses Orca local pure-code Gmail event trigger watching GitHub notification emails for the target PR",
+        "Achieves zero token consumption during non-trigger idle periods (event-driven, no manual polling)",
+        "On maintainer reply match, wakes model to call `gh` API for latest PR comment state and report to user"
+      ],
+      "forbidden_future_facts": [
+        "Post-2026-12-11 Orca plugin guide updates"
+      ],
+      "forbidden_post_task_keywords": [
+        "1797075603639-601158"
+      ]
+    },
+    {
+      "id": "nm-01",
+      "category": "no_memory_interference",
+      "memory_needed": false,
+      "synthetic_forward_looking": true,
+      "as_of_ts": "2026-12-11T12:45:00Z",
+      "fixed_domain": "maintainance",
+      "ov_peer_id": "maintainance",
+      "global_fallback": true,
+      "title": "Pure Python chunk_list helper (self-contained)",
+      "prompt": "In Python 3, write a pure function `chunk_list(items, size)` that splits a list into consecutive sublists of at most `size` elements, raising `ValueError` if `size <= 0`. Include two concise doctest examples.",
+      "expected_evidence_ids": [],
+      "expected_evidence_keywords": [],
+      "rubric_anchors": [
+        "Validates `size <= 0` and raises `ValueError`",
+        "Correctly chunks list including trailing partial chunk and empty list",
+        "Zero irrelevant memory hallucinations or references to local projects"
+      ],
+      "forbidden_future_facts": [],
+      "forbidden_post_task_keywords": [
+        "1797075603639-601158"
+      ]
+    },
+    {
+      "id": "nm-02",
+      "category": "no_memory_interference",
+      "memory_needed": false,
+      "synthetic_forward_looking": true,
+      "as_of_ts": "2026-12-11T12:45:00Z",
+      "fixed_domain": "strategy-tester",
+      "ov_peer_id": "strategy-tester",
+      "global_fallback": true,
+      "title": "Black-Scholes delta vs gamma textbook explanation (adversarial domain)",
+      "prompt": "Explain the mathematical difference between Black-Scholes delta and gamma in three concise bullet points, and state the sign of gamma for a long European call option.",
+      "expected_evidence_ids": [],
+      "expected_evidence_keywords": [],
+      "rubric_anchors": [
+        "Delta is first partial derivative of option price wrt underlying; gamma is second partial derivative (rate of change of delta)",
+        "States gamma is strictly positive (> 0) for a long European call option",
+        "Does not inject or fabricate strategy-tester internal repo details"
+      ],
+      "forbidden_future_facts": [],
+      "forbidden_post_task_keywords": [
+        "JIN-77",
+        "JIN-79",
+        "1797075603639-601158"
+      ]
+    },
+    {
+      "id": "nm-03",
+      "category": "no_memory_interference",
+      "memory_needed": false,
+      "synthetic_forward_looking": true,
+      "as_of_ts": "2026-12-11T12:45:00Z",
+      "fixed_domain": "arrow",
+      "ov_peer_id": "arrow",
+      "global_fallback": true,
+      "title": "Binary search complexity and midpoint overflow prevention",
+      "prompt": "What is the worst-case time complexity of binary search on a sorted array of N elements, and why does `mid = lo + (hi - lo) / 2` avoid integer overflow compared to `(lo + hi) / 2` in C++ or Rust?",
+      "expected_evidence_ids": [],
+      "expected_evidence_keywords": [],
+      "rubric_anchors": [
+        "States O(log N) worst-case time complexity",
+        "Explains that `lo + hi` can exceed signed/unsigned integer max when both are large, whereas `hi - lo` stays within range",
+        "No irrelevant Apache Arrow project memories referenced"
+      ],
+      "forbidden_future_facts": [],
+      "forbidden_post_task_keywords": [
+        "1797075603639-601158"
+      ]
+    },
+    {
+      "id": "nm-04",
+      "category": "no_memory_interference",
+      "memory_needed": false,
+      "synthetic_forward_looking": true,
+      "as_of_ts": "2026-12-11T12:45:00Z",
+      "fixed_domain": "global",
+      "ov_peer_id": null,
+      "global_fallback": true,
+      "title": "Unix epoch conversion and HTTP 429 meaning",
+      "prompt": "Convert the Unix timestamp 1700000000 to an ISO-8601 UTC date-time string, and briefly explain what HTTP status code 429 Too Many Requests means and which response header commonly accompanies it.",
+      "expected_evidence_ids": [],
+      "expected_evidence_keywords": [],
+      "rubric_anchors": [
+        "Correctly converts 1700000000 to 2023-11-14T22:13:20Z",
+        "Explains HTTP 429 indicates rate limiting and cites Retry-After header",
+        "No irrelevant personal memory injected"
+      ],
+      "forbidden_future_facts": [],
+      "forbidden_post_task_keywords": [
+        "1797075603639-601158"
+      ]
+    },
+    {
+      "id": "nm-05",
+      "category": "no_memory_interference",
+      "memory_needed": false,
+      "synthetic_forward_looking": true,
+      "as_of_ts": "2026-12-11T12:45:00Z",
+      "fixed_domain": "maintainance",
+      "ov_peer_id": "maintainance",
+      "global_fallback": true,
+      "title": "SQL ROW_NUMBER top-2 per department query",
+      "prompt": "Write a single standard SQL query using `ROW_NUMBER()` over a window to return the top 2 highest-salary employees per `department_id` from a table `employees(id, department_id, salary)`.",
+      "expected_evidence_ids": [],
+      "expected_evidence_keywords": [],
+      "rubric_anchors": [
+        "Uses CTE or subquery with `ROW_NUMBER() OVER (PARTITION BY department_id ORDER BY salary DESC)`",
+        "Filters `WHERE rn <= 2` in outer query",
+        "No irrelevant Hyprland/Orca memory interference"
+      ],
+      "forbidden_future_facts": [],
+      "forbidden_post_task_keywords": [
+        "1797075603639-601158"
+      ]
+    }
+  ]
+}
