@@ -125,6 +125,28 @@ args = ["mcp", "--shared", "--idle-secs", "1800"]
 CORTEX_MD_HOME = "/path/to/your/.cortex-md"
 ```
 
+**Optional Codex auto-recall** requires Node.js and the running shared daemon.
+Run `install -Dm755 scripts/codex/codex-recall-hook.mjs ~/.local/share/cortex-md/codex-recall-hook.mjs`
+and append this group to `hooks.UserPromptSubmit` in `~/.codex/hooks.json`, preserving existing groups.
+
+```json
+{
+  "hooks": [{
+    "type": "command",
+    "command": "node ~/.local/share/cortex-md/codex-recall-hook.mjs",
+    "timeout": 10,
+    "statusMessage": "Recalling cortex-md context"
+  }]
+}
+```
+
+The hook sends up to 1,000 prompt characters to `context_recall` over
+`$CORTEX_MD_DIR/.index/cortex.sock` (default directory `~/.cortex-md`).
+The daemon's configured embedding provider may receive the query. Trivial prompts,
+empty results and daemon failures add no context. Override the defaults with
+`CORTEX_MD_MIN_SCORE` (0.65 unless configured), `CORTEX_MD_MAX_TOKENS` (1200),
+`CORTEX_MD_LIMIT` (6) and `CORTEX_MD_TIMEOUT_MS` (4500, capped at 5000).
+
 ### 6. Daily CLI Workflows (`write`, `recall`, `index`, `hits`, `dream`, `logs`, `audit`)
 
 ```bash
