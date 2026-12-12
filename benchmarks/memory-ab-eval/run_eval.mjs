@@ -294,7 +294,7 @@ export function assertWithinDeadline(budgetState, stage = "pipeline") {
 
 export function getModelPricing(model, guardrails = {}) {
   const builtinRef = {
-    "deepseek/deepseek-v4-flash": { input_usd: 0.09, output_usd: 0.18 },
+    "deepseek/deepseek-v4-flash": { input_usd: 0.07, output_usd: 0.14 },
     "deepseek/deepseek-v4.1-flash": { input_usd: 0.05, output_usd: 0.48 },
   };
   const map = guardrails.model_pricing_per_1m || {};
@@ -718,7 +718,7 @@ export async function runArmCCortex({
     const latencyMs = Math.round((performance.now() - t0) * 100) / 100;
     return {
       ok: false,
-      error: String(err?.message || err).slice(0, 300),
+      error: "recall_failed",
       latency_ms: latencyMs,
       engine_total_ms: latencyMs,
       bm25_ms: null,
@@ -892,7 +892,7 @@ async function createOpenVikingRunner({ allowOvOutbound = false }) {
       const latencyMs = Math.round((performance.now() - t0) * 100) / 100;
       return {
         ok: false,
-        error: String(err?.message || err).slice(0, 300),
+        error: "recall_failed",
         latency_ms: latencyMs,
         resolved_domain: peerId || "global",
         historical_verifiable: false,
@@ -947,34 +947,54 @@ function planAC(entries, model, guardrails, countTokensFn) {
   };
 }
 
-function inspectCompletion(httpOk, data, model, provider) {
+const PINNED_MODEL = "deepseek/deepseek-v4-flash";
+const PINNED_ENDPOINT = "cohere/zdr/fp8";
+const FINISH_REASONS = new Set(["stop", "length", "tool_calls", "content_filter", "error", "COMPLETE", "MAX_TOKENS"]);
+const HTTP_ERRORS = {
+  400: "bad_request", 401: "unauthorized", 402: "payment_required", 403: "forbidden",
+  404: "not_found", 408: "request_timeout", 429: "rate_limited", 500: "server_error",
+  502: "bad_gateway", 503: "unavailable", 504: "gateway_timeout",
+};
+
+function tokenCount(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function inspectCompletion(httpStatus, data) {
+  if (!Number.isInteger(httpStatus)) httpStatus = null;
+  const httpOk = httpStatus >= 200 && httpStatus < 300;
+  const modelMatches = data?.model === PINNED_MODEL;
+  const providerMatches = typeof data?.provider === "string" && /^cohere$/i.test(data.provider);
   const choice = data?.choices?.[0];
   const message = choice?.message;
   const content = message?.content;
   const reasoningTokens = data?.usage?.completion_tokens_details?.reasoning_tokens ?? null;
   const reasoningPresent = Boolean(message?.reasoning || message?.reasoning_content || message?.reasoning_details?.length);
-  const invalidReason = !httpOk ? "http_error"
+  const invalidReason = httpStatus === null ? "request_failed"
+    : !httpOk ? "http_error"
     : data?.error != null || choice?.error != null ? "api_error"
     : choice?.finish_reason !== "stop" ? "finish_reason"
     : typeof content !== "string" || !content.trim() ? "empty_content"
     : message.tool_calls != null && (!Array.isArray(message.tool_calls) || message.tool_calls.length) ? "tool_calls"
     : message.refusal != null && message.refusal !== "" ? "refusal"
-    : typeof data.model !== "string" || !data.model.trim() || data.model !== model ? "model_mismatch"
-    : typeof data.provider !== "string" || !/^[a-zA-Z0-9_-]+$/.test(data.provider) ||
-      data.provider.toLowerCase() !== provider.toLowerCase() ? "provider_mismatch"
+    : !modelMatches ? "model_mismatch"
+    : !providerMatches ? "provider_mismatch"
     : typeof reasoningTokens !== "number" || !Number.isFinite(reasoningTokens) || reasoningTokens !== 0 ? "invalid_reasoning_tokens"
     : reasoningPresent ? "reasoning_output"
     : null;
   return {
     http_ok: httpOk,
-    finish_reason: choice?.finish_reason ?? null,
-    native_finish_reason: choice?.native_finish_reason ?? null,
-    completion_tokens: data?.usage?.completion_tokens ?? null,
-    reasoning_tokens: reasoningTokens,
+    http_status: httpStatus,
+    ...(invalidReason && { error_message: invalidReason === "http_error"
+      ? HTTP_ERRORS[httpStatus] ?? "unknown_error" : invalidReason }),
+    finish_reason: FINISH_REASONS.has(choice?.finish_reason) ? choice.finish_reason : null,
+    native_finish_reason: FINISH_REASONS.has(choice?.native_finish_reason) ? choice.native_finish_reason : null,
+    completion_tokens: tokenCount(data?.usage?.completion_tokens),
+    reasoning_tokens: tokenCount(reasoningTokens),
     reasoning_present: reasoningPresent,
     visible_content_chars: typeof content === "string" ? content.length : 0,
-    response_model: data?.model ?? null,
-    response_provider: data?.provider ?? null,
+    response_model: modelMatches ? PINNED_MODEL : null,
+    response_provider: providerMatches ? data.provider : null,
     valid_answer: invalidReason === null,
     invalid_reason: invalidReason,
   };
@@ -993,7 +1013,7 @@ export async function runLiveLlmCall({
   countTokensFn = countTokensTiktoken,
   allowInsecureLocalhostForTest = false,
 }) {
-  const provider = guardrails.provider_only ?? "deepseek";
+  const endpointTag = guardrails.provider_only ?? PINNED_ENDPOINT;
   const systemPrompt = buildSystemPrompt(injectedContext);
   const fullPromptText = `${systemPrompt}\n${prompt}`;
   const maxOutputTokens = guardrails.max_output_tokens ?? 1600;
@@ -1014,6 +1034,9 @@ export async function runLiveLlmCall({
     guardrails,
     allowInsecureLocalhostForTest,
   });
+
+  if (model !== PINNED_MODEL || endpointTag !== PINNED_ENDPOINT || maxOutputTokens !== 1600)
+    throw new Error("OUTBOUND_BLOCKED: unexpected route or output budget");
 
   const perReqTimeoutMs = guardrails.per_request_timeout_ms || 30000;
   let effectiveTimeoutMs = perReqTimeoutMs;
@@ -1041,7 +1064,7 @@ export async function runLiveLlmCall({
         temperature: 0,
         max_tokens: maxOutputTokens,
         reasoning: { enabled: false },
-        provider: { only: [provider], allow_fallbacks: false },
+        provider: { only: [endpointTag], allow_fallbacks: false, zdr: true, require_parameters: true },
         messages: [
           { role: "system", content: systemPrompt },
           { role: "user", content: prompt },
@@ -1053,11 +1076,11 @@ export async function runLiveLlmCall({
       throw new Error(`OUTBOUND_BLOCKED: HTTP redirect (${res.status}) rejected`);
     }
     const data = await res.json().catch(() => null);
-    const telemetry = inspectCompletion(res.ok === true, data, model, provider);
+    const telemetry = inspectCompletion(res.status, data);
     const usage = data?.usage;
-    const inputTokens = usage?.prompt_tokens ?? null;
+    const inputTokens = tokenCount(usage?.prompt_tokens);
     const outputTokens = telemetry.completion_tokens;
-    const metered = [inputTokens, outputTokens].every(n => Number.isSafeInteger(n) && n >= 0);
+    const metered = inputTokens !== null && outputTokens !== null;
     const totalTokens = metered ? inputTokens + outputTokens : null;
     const pricing = getModelPricing(model, guardrails);
     const actualMicroUsd = metered ? Math.ceil(inputTokens * pricing.input_usd + outputTokens * pricing.output_usd) : null;
@@ -1080,7 +1103,7 @@ export async function runLiveLlmCall({
       total_tokens: totalTokens,
       cost_micro_usd: actualMicroUsd,
       cost_usd: costUsd,
-      tool_calls: data?.choices?.[0]?.message?.tool_calls?.length ?? 0,
+      tool_calls: Array.isArray(data?.choices?.[0]?.message?.tool_calls) ? data.choices[0].message.tool_calls.length : 0,
     };
   } finally {
     clearTimeout(timer);
@@ -1440,7 +1463,7 @@ export async function runBenchmarkPipeline({
       memory_needed: task.memory_needed,
       strict_paired_ac: true,
       model,
-      arms: Object.fromEntries(acArmKeys.map(k => [k, { status: "not_requested" }])),
+      arms: Object.fromEntries(acArmKeys.map(k => [k, { status: "not_requested", http_status: null }])),
     }));
     let validAnswers = 0;
     const audit = { run_id: runId, model, tasks: acTelemetry };
@@ -1461,7 +1484,8 @@ export async function runBenchmarkPipeline({
           allowPrivateOutbound, guardrails, budgetState, fetchImpl, countTokensFn, allowInsecureLocalhostForTest,
         });
       } catch {
-        Object.assign(target, inspectCompletion(false, null), { status: "failed", invalid_reason: "request_failed" });
+        Object.assign(target, inspectCompletion(null, null), { status: "failed" });
+        if (probe) target.passed = false;
         abortRun(probe ? "probe_failed" : "request_failed");
       }
       Object.assign(target, result.telemetry, {
@@ -1581,7 +1605,7 @@ export async function runBenchmarkPipeline({
 
       const compactAC = {};
       for (const [k, v] of Object.entries(acArmsMap)) {
-        const copy = { ...v, context_preview: (v.formatted_context || "").slice(0, 220) };
+        const copy = { ...v };
         delete copy.formatted_context;
         compactAC[k] = copy;
       }
@@ -1596,7 +1620,7 @@ export async function runBenchmarkPipeline({
       });
 
       if (armB) {
-        const copyB = { ...armB, context_preview: (armB.formatted_context || "").slice(0, 220) };
+        const copyB = { ...armB };
         delete copyB.formatted_context;
         bRecords.push({
           id: task.id,
@@ -1751,8 +1775,8 @@ async function main() {
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  main().catch((err) => {
-    console.error(`[run_eval] FATAL: ${err?.message || err}`);
+  main().catch(() => {
+    console.error("[run_eval] evaluation_failed");
     process.exit(1);
   });
 }

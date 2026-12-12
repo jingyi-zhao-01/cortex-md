@@ -21,7 +21,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -82,7 +82,7 @@ function expandFixture(tasks) {
   for (let i = 2; i <= 20; i++) tasks.push({ ...tasks[0], id: "cs-" + String(i).padStart(2, "0") });
 }
 
-const matchingRoute = { model: "deepseek/deepseek-v4-flash", provider: "DeepSeek" };
+const matchingRoute = { model: "deepseek/deepseek-v4-flash", provider: "Cohere" };
 const noReasoning = { completion_tokens_details: { reasoning_tokens: 0 } };
 
 function makeMinimalSuite(tasks) {
@@ -104,7 +104,7 @@ function makeMinimalSuite(tasks) {
       total_run_timeout_ms: 60000,
       max_total_tokens_budget: 100000,
       max_total_cost_usd: 0.5,
-      model_pricing_per_1m: { "deepseek/deepseek-v4-flash": { input_usd: 0.15, output_usd: 0.6 } },
+      model_pricing_per_1m: { "deepseek/deepseek-v4-flash": { input_usd: 0.07, output_usd: 0.14 } },
     },
     production_recall_config: {
       arm_a_no_memory: { enabled: false },
@@ -912,7 +912,7 @@ test("Loopback Chat Completions payload, strict validity and nullable usage tele
       [{ content: "text" }, "stop", { usage: { prompt_tokens: 12, completion_tokens: 3 } }, "invalid_reasoning_tokens"],
     ];
     for (const [message, finish_reason, extra, expected] of cases) {
-      response = { choices: [{ message, finish_reason, native_finish_reason: "native" }],
+      response = { choices: [{ message, finish_reason, native_finish_reason: "COMPLETE" }],
         ...matchingRoute, usage: noReasoning, ...extra };
       const { telemetry } = await runLiveLlmCall({
         prompt: "Demo", injectedContext: "", model: "deepseek/deepseek-v4-flash",
@@ -924,7 +924,7 @@ test("Loopback Chat Completions payload, strict validity and nullable usage tele
       assert.equal(telemetry.reasoning_tokens, expected === "invalid_reasoning_tokens" ? null : 0);
       assert.equal(telemetry.http_ok, true);
       assert.equal(telemetry.finish_reason, finish_reason);
-      assert.equal(telemetry.native_finish_reason, "native");
+      assert.equal(telemetry.native_finish_reason, "COMPLETE");
       assert.equal(telemetry.response_model, matchingRoute.model);
       assert.equal(telemetry.response_provider, matchingRoute.provider);
       assert.equal(telemetry.completion_tokens, extra.usage?.completion_tokens ?? null);
@@ -938,10 +938,11 @@ test("Loopback Chat Completions payload, strict validity and nullable usage tele
 
 function checkPayload(body) {
   assert.equal(body.model, "deepseek/deepseek-v4-flash");
+  assert.equal(body.temperature, 0);
   assert.equal(body.max_tokens, 1600);
   assert.ok(!("max_output_tokens" in body));
   assert.deepEqual(body.reasoning, { enabled: false });
-  assert.deepEqual(body.provider, { only: ["deepseek"], allow_fallbacks: false });
+  assert.deepEqual(body.provider, { only: ["cohere/zdr/fp8"], allow_fallbacks: false, zdr: true, require_parameters: true });
 }
 
 test("Loopback probe gates private calls, first invalid aborts, only 40 valid answers release 20 pairs", async () => {
@@ -956,6 +957,7 @@ test("Loopback probe gates private calls, first invalid aborts, only 40 valid an
     requests.push(JSON.parse(raw));
     const response = {
       ...matchingRoute,
+      provider: requests.length === 1 ? "Cohere" : "cohere",
       choices: [{ message: { content: "OK" }, finish_reason: "stop" }],
       usage: { prompt_tokens: 10, completion_tokens: 5, ...noReasoning },
     };
@@ -979,8 +981,12 @@ test("Loopback probe gates private calls, first invalid aborts, only 40 valid an
     const suite = JSON.parse(readFileSync(new URL("./tasks.json", import.meta.url), "utf8"));
     const fixture = makeMinimalSuite(tasks);
     fixture.outbound_guardrails = suite.outbound_guardrails;
+    const canary = "canary-secret canary-prompt canary-memory canary-reasoning";
     const failures = [
-      ["http_error", (_, res) => { res.statusCode = 503; }],
+      ["request_failed", (_, res) => res.destroy(), null],
+      ["request_failed", (_, res) => res.writeHead(302, { Location: "/never-follow" }), null],
+      ["provider_mismatch", r => { r.provider = "DeepInfra"; }],
+      ["provider_mismatch", r => { r.provider = "cohere/zdr/fp8"; }],
       ["finish_reason", r => { r.choices[0].finish_reason = "length"; }],
       ["empty_content", r => { r.choices[0].message.content = " "; }],
       ["reasoning_output", r => { r.choices[0].message.reasoning = "discard-me"; }],
@@ -995,12 +1001,27 @@ test("Loopback probe gates private calls, first invalid aborts, only 40 valid an
         failures.push([field + "_mismatch", r => { r[field] = value; }]);
       }
     }
-    const scenarios = failures.flatMap(([reason, mutate]) => [1, 3].map(failAt => ({ failAt, reason, mutate })));
+    for (const [status, error] of [[200, "api_error"], [404, "not_found"], [500, "server_error"], [599, "unknown_error"]]) {
+      failures.push([status === 200 ? "api_error" : "http_error", (r, res) => {
+        res.statusCode = status;
+        res.setHeader("X-Mock", canary);
+        r.error = { code: canary, message: canary };
+        r.provider = r.model = r.choices[0].native_finish_reason = canary;
+        r.choices[0].message = { content: canary, reasoning: canary, tool_calls: { length: canary } };
+        r.usage = { prompt_tokens: canary, completion_tokens: canary, completion_tokens_details: { reasoning_tokens: canary } };
+      }, status, error]);
+    }
+    const scenarios = failures.flatMap(([reason, mutate, status = 200, error = reason]) =>
+      [1, 3].map(failAt => ({ failAt, reason, mutate, status, error })));
     scenarios.push({ failAt: null });
     for (scenario of scenarios) {
       requests.length = 0;
       const outDir = mkdtempSync(join(root, "case-"));
       const run = () => runBenchmarkPipeline({
+        fetchImpl: async (...args) => {
+          try { return await fetch(...args); }
+          catch { throw new Error(canary); }
+        },
         countTokensFn, suite: fixture, tasks, repoDir, outDir, mode: "live", allowPrivateOutbound: true,
         llmBaseUrl: `http://127.0.0.1:${server.address().port}`, allowInsecureLocalhostForTest: true,
         armCRunner: async () => ({ ok: true, hits: 1, latency_ms: 1, injected_tokens: 1,
@@ -1008,8 +1029,24 @@ test("Loopback probe gates private calls, first invalid aborts, only 40 valid an
       });
       const success = scenario.failAt === null;
       const invalid = scenario.failAt === 3;
-      if (success) await run();
-      else await assert.rejects(run, invalid ? /invalid_answer/ : /probe_failed/);
+      const stdout = process.stdout.write;
+      const stderr = process.stderr.write;
+      let output = "";
+      try {
+        process.stdout.write = process.stderr.write = chunk => { output += chunk; return true; };
+        if (success) await run();
+        else await assert.rejects(run, err => {
+          assert.doesNotMatch(err.message, /canary-/);
+          return (invalid ? /invalid_answer|request_failed/ : /probe_failed/).test(err.message);
+        });
+      } finally {
+        process.stdout.write = stdout;
+        process.stderr.write = stderr;
+      }
+      assert.doesNotMatch(output, /canary-/);
+      for (const file of readdirSync(outDir, { recursive: true, withFileTypes: true })) {
+        if (file.isFile()) assert.doesNotMatch(readFileSync(join(file.parentPath, file.name), "utf8"), /canary-/);
+      }
       assert.equal(requests.length, success ? 41 : invalid ? 3 : 1);
       requests.forEach(checkPayload);
       assert.doesNotMatch(JSON.stringify(requests[0]), /Private|Injected Memory/);
@@ -1021,18 +1058,24 @@ test("Loopback probe gates private calls, first invalid aborts, only 40 valid an
       assert.equal(audit.probe.passed, success || invalid);
       assert.equal(audit.valid_answers, success ? 40 : invalid ? 1 : 0);
       const arms = audit.tasks.flatMap(t => Object.values(t.arms));
-      assert.equal(arms.filter(a => a.status === "not_requested").length, 41 - requests.length);
+      const pending = arms.filter(a => a.status === "not_requested");
+      assert.equal(pending.length, 41 - requests.length);
+      assert.ok(pending.every(a => a.http_status === null && !("error_message" in a)));
       if (success) {
         for (const call of [audit.probe, ...arms]) {
           assert.equal(call.valid_answer, true);
           assert.equal(call.response_model, matchingRoute.model);
-          assert.equal(call.response_provider, matchingRoute.provider);
+          assert.equal(call.response_provider, call === audit.probe ? "Cohere" : "cohere");
+          assert.equal(call.http_status, 200);
+          assert.ok(!("error_message" in call));
           assert.equal(call.reasoning_tokens, 0);
         }
       } else {
         const failed = invalid ? arms[1] : audit.probe;
         assert.equal(failed.valid_answer, false);
         assert.equal(failed.invalid_reason, scenario.reason);
+        assert.equal(failed.http_status, scenario.status);
+        assert.equal(failed.error_message, scenario.error);
         assert.ok(arms.slice(invalid ? 2 : 0).every(a => a.status === "not_requested"));
       }
     }
