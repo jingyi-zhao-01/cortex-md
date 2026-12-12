@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.9.5] - 2026-12-12
+
+### Changed
+- **benchmarks**: add Step 2 live A/C Stage 2 unblind and empty-answer root-cause diagnosis report
+
 ## [v0.9.4] - 2026-12-12
 
 ### Changed
