@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.9.2] - 2026-12-12
+
+### Fixed
+- **benchmarks**: enforce 2-arm offline pipeline, per-task DB isolation, 2-phase zero-outbound gate, cost/redirect guardrails, and SHA256 unblind lock
+
 ## [v0.9.1] - 2026-12-12
 
 ### Fixed
