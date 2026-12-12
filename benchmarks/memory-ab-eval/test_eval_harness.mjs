@@ -82,6 +82,9 @@ function expandFixture(tasks) {
   for (let i = 2; i <= 20; i++) tasks.push({ ...tasks[0], id: "cs-" + String(i).padStart(2, "0") });
 }
 
+const matchingRoute = { model: "deepseek/deepseek-v4-flash", provider: "DeepSeek" };
+const noReasoning = { completion_tokens_details: { reasoning_tokens: 0 } };
+
 function makeMinimalSuite(tasks) {
   return {
     schema_version: "2.2.0",
@@ -318,6 +321,7 @@ test("Real Local Mock HTTP Server E2E: authorized flow, Arm B isolation, pack_ma
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(
       JSON.stringify({
+        ...matchingRoute,
         choices: [
           {
             finish_reason: "stop",
@@ -331,8 +335,8 @@ test("Real Local Mock HTTP Server E2E: authorized flow, Arm B isolation, pack_ma
           },
         ],
         usage: hasMem
-          ? { prompt_tokens: 400, completion_tokens: 100, total_tokens: 500 }
-          : { prompt_tokens: 800, completion_tokens: 200, total_tokens: 1000 },
+          ? { ...noReasoning, prompt_tokens: 400, completion_tokens: 100, total_tokens: 500 }
+          : { ...noReasoning, prompt_tokens: 800, completion_tokens: 200, total_tokens: 1000 },
       }),
     );
   });
@@ -739,8 +743,9 @@ test("External frozen digest rejects same-file forged grades_sha256 (0 key reads
     ok: true,
     status: 200,
     json: async () => ({
+      ...matchingRoute,
       choices: [{ finish_reason: "stop", message: { content: "Answer" } }],
-      usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 },
+      usage: { ...noReasoning, prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 },
     }),
   });
 
@@ -903,11 +908,12 @@ test("Loopback Chat Completions payload, strict validity and nullable usage tele
       [{ content: "text", tool_calls: [{}] }, "stop", {}, "tool_calls"],
       [{ content: "text", refusal: "no" }, "stop", {}, "refusal"],
       [{ content: "2+2=5", tool_calls: [], refusal: "" }, "stop", {}, null],
-      [{ content: "text" }, "stop", { usage: { prompt_tokens: 12, completion_tokens: 3 } }, null],
+      [{ content: "text" }, "stop", { usage: undefined }, "invalid_reasoning_tokens"],
+      [{ content: "text" }, "stop", { usage: { prompt_tokens: 12, completion_tokens: 3 } }, "invalid_reasoning_tokens"],
     ];
     for (const [message, finish_reason, extra, expected] of cases) {
       response = { choices: [{ message, finish_reason, native_finish_reason: "native" }],
-        model: "actual-model", provider: "actual-provider", ...extra };
+        ...matchingRoute, usage: noReasoning, ...extra };
       const { telemetry } = await runLiveLlmCall({
         prompt: "Demo", injectedContext: "", model: "deepseek/deepseek-v4-flash",
         baseUrl: `http://127.0.0.1:${server.address().port}`, allowInsecureLocalhostForTest: true,
@@ -915,12 +921,12 @@ test("Loopback Chat Completions payload, strict validity and nullable usage tele
       });
       assert.equal(telemetry.valid_answer, expected === null);
       assert.equal(telemetry.invalid_reason, expected);
-      assert.equal(telemetry.reasoning_tokens, null);
+      assert.equal(telemetry.reasoning_tokens, expected === "invalid_reasoning_tokens" ? null : 0);
       assert.equal(telemetry.http_ok, true);
       assert.equal(telemetry.finish_reason, finish_reason);
       assert.equal(telemetry.native_finish_reason, "native");
-      assert.equal(telemetry.response_model, "actual-model");
-      assert.equal(telemetry.response_provider, "actual-provider");
+      assert.equal(telemetry.response_model, matchingRoute.model);
+      assert.equal(telemetry.response_provider, matchingRoute.provider);
       assert.equal(telemetry.completion_tokens, extra.usage?.completion_tokens ?? null);
       assert.equal(telemetry.visible_content_chars, message.content?.length ?? 0);
       checkPayload(requests.at(-1));
@@ -948,16 +954,13 @@ test("Loopback probe gates private calls, first invalid aborts, only 40 valid an
     let raw = "";
     for await (const chunk of req) raw += chunk;
     requests.push(JSON.parse(raw));
-    const probe = requests.length === 1;
-    const message = { content: scenario === "invalid" && requests.length === 3 ? " " : "OK" };
-    if (probe && scenario === "text") message.reasoning_content = "discard-me";
-    if (probe && scenario === "reasoning") message.reasoning = "discard-me";
-    if (probe && scenario === "http") res.statusCode = 503;
-    res.end(JSON.stringify({
-      choices: [{ message, finish_reason: probe && scenario === "short" ? "length" : "stop" }],
-      usage: { prompt_tokens: 10, completion_tokens: 5,
-        completion_tokens_details: { reasoning_tokens: probe && scenario === "tokens" ? 4 : 0 } },
-    }));
+    const response = {
+      ...matchingRoute,
+      choices: [{ message: { content: "OK" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 10, completion_tokens: 5, ...noReasoning },
+    };
+    if (requests.length === scenario.failAt) scenario.mutate(response, res);
+    res.end(JSON.stringify(response));
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   try {
@@ -976,17 +979,35 @@ test("Loopback probe gates private calls, first invalid aborts, only 40 valid an
     const suite = JSON.parse(readFileSync(new URL("./tasks.json", import.meta.url), "utf8"));
     const fixture = makeMinimalSuite(tasks);
     fixture.outbound_guardrails = suite.outbound_guardrails;
-    for (scenario of ["tokens", "text", "reasoning", "http", "short", "invalid", "success"]) {
+    const failures = [
+      ["http_error", (_, res) => { res.statusCode = 503; }],
+      ["finish_reason", r => { r.choices[0].finish_reason = "length"; }],
+      ["empty_content", r => { r.choices[0].message.content = " "; }],
+      ["reasoning_output", r => { r.choices[0].message.reasoning = "discard-me"; }],
+      ["reasoning_output", r => { r.choices[0].message.reasoning_content = "discard-me"; }],
+      ["invalid_reasoning_tokens", r => { delete r.usage.completion_tokens_details; }],
+    ];
+    for (const value of [undefined, null, "0", false, 5, -1]) {
+      failures.push(["invalid_reasoning_tokens", r => { r.usage.completion_tokens_details = { reasoning_tokens: value }; }]);
+    }
+    for (const field of ["model", "provider"]) {
+      for (const value of [undefined, null, "", 42, "other", "deepseeK"]) {
+        failures.push([field + "_mismatch", r => { r[field] = value; }]);
+      }
+    }
+    const scenarios = failures.flatMap(([reason, mutate]) => [1, 3].map(failAt => ({ failAt, reason, mutate })));
+    scenarios.push({ failAt: null });
+    for (scenario of scenarios) {
       requests.length = 0;
-      const outDir = join(root, scenario);
+      const outDir = mkdtempSync(join(root, "case-"));
       const run = () => runBenchmarkPipeline({
         countTokensFn, suite: fixture, tasks, repoDir, outDir, mode: "live", allowPrivateOutbound: true,
         llmBaseUrl: `http://127.0.0.1:${server.address().port}`, allowInsecureLocalhostForTest: true,
         armCRunner: async () => ({ ok: true, hits: 1, latency_ms: 1, injected_tokens: 1,
           leak_hits: [], formatted_context: "Private memory" }),
       });
-      const success = scenario === "success";
-      const invalid = scenario === "invalid";
+      const success = scenario.failAt === null;
+      const invalid = scenario.failAt === 3;
       if (success) await run();
       else await assert.rejects(run, invalid ? /invalid_answer/ : /probe_failed/);
       assert.equal(requests.length, success ? 41 : invalid ? 3 : 1);
@@ -1001,8 +1022,19 @@ test("Loopback probe gates private calls, first invalid aborts, only 40 valid an
       assert.equal(audit.valid_answers, success ? 40 : invalid ? 1 : 0);
       const arms = audit.tasks.flatMap(t => Object.values(t.arms));
       assert.equal(arms.filter(a => a.status === "not_requested").length, 41 - requests.length);
-      if (invalid) assert.equal(arms[1].invalid_reason, "empty_content");
-      if (success) assert.equal(arms.filter(a => a.valid_answer).length, 40);
+      if (success) {
+        for (const call of [audit.probe, ...arms]) {
+          assert.equal(call.valid_answer, true);
+          assert.equal(call.response_model, matchingRoute.model);
+          assert.equal(call.response_provider, matchingRoute.provider);
+          assert.equal(call.reasoning_tokens, 0);
+        }
+      } else {
+        const failed = invalid ? arms[1] : audit.probe;
+        assert.equal(failed.valid_answer, false);
+        assert.equal(failed.invalid_reason, scenario.reason);
+        assert.ok(arms.slice(invalid ? 2 : 0).every(a => a.status === "not_requested"));
+      }
     }
   } finally {
     await new Promise(resolve => server.close(resolve));

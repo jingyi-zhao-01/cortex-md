@@ -947,24 +947,31 @@ function planAC(entries, model, guardrails, countTokensFn) {
   };
 }
 
-function inspectCompletion(httpOk, data) {
+function inspectCompletion(httpOk, data, model, provider) {
   const choice = data?.choices?.[0];
   const message = choice?.message;
   const content = message?.content;
+  const reasoningTokens = data?.usage?.completion_tokens_details?.reasoning_tokens ?? null;
+  const reasoningPresent = Boolean(message?.reasoning || message?.reasoning_content || message?.reasoning_details?.length);
   const invalidReason = !httpOk ? "http_error"
     : data?.error != null || choice?.error != null ? "api_error"
     : choice?.finish_reason !== "stop" ? "finish_reason"
     : typeof content !== "string" || !content.trim() ? "empty_content"
     : message.tool_calls != null && (!Array.isArray(message.tool_calls) || message.tool_calls.length) ? "tool_calls"
     : message.refusal != null && message.refusal !== "" ? "refusal"
+    : typeof data.model !== "string" || !data.model.trim() || data.model !== model ? "model_mismatch"
+    : typeof data.provider !== "string" || !/^[a-zA-Z0-9_-]+$/.test(data.provider) ||
+      data.provider.toLowerCase() !== provider.toLowerCase() ? "provider_mismatch"
+    : typeof reasoningTokens !== "number" || !Number.isFinite(reasoningTokens) || reasoningTokens !== 0 ? "invalid_reasoning_tokens"
+    : reasoningPresent ? "reasoning_output"
     : null;
   return {
     http_ok: httpOk,
     finish_reason: choice?.finish_reason ?? null,
     native_finish_reason: choice?.native_finish_reason ?? null,
     completion_tokens: data?.usage?.completion_tokens ?? null,
-    reasoning_tokens: data?.usage?.completion_tokens_details?.reasoning_tokens ?? null,
-    reasoning_present: Boolean(message?.reasoning || message?.reasoning_content || message?.reasoning_details?.length),
+    reasoning_tokens: reasoningTokens,
+    reasoning_present: reasoningPresent,
     visible_content_chars: typeof content === "string" ? content.length : 0,
     response_model: data?.model ?? null,
     response_provider: data?.provider ?? null,
@@ -986,6 +993,7 @@ export async function runLiveLlmCall({
   countTokensFn = countTokensTiktoken,
   allowInsecureLocalhostForTest = false,
 }) {
+  const provider = guardrails.provider_only ?? "deepseek";
   const systemPrompt = buildSystemPrompt(injectedContext);
   const fullPromptText = `${systemPrompt}\n${prompt}`;
   const maxOutputTokens = guardrails.max_output_tokens ?? 1600;
@@ -1033,7 +1041,7 @@ export async function runLiveLlmCall({
         temperature: 0,
         max_tokens: maxOutputTokens,
         reasoning: { enabled: false },
-        provider: { only: [guardrails.provider_only ?? "deepseek"], allow_fallbacks: false },
+        provider: { only: [provider], allow_fallbacks: false },
         messages: [
           { role: "system", content: systemPrompt },
           { role: "user", content: prompt },
@@ -1045,7 +1053,7 @@ export async function runLiveLlmCall({
       throw new Error(`OUTBOUND_BLOCKED: HTTP redirect (${res.status}) rejected`);
     }
     const data = await res.json().catch(() => null);
-    const telemetry = inspectCompletion(res.ok === true, data);
+    const telemetry = inspectCompletion(res.ok === true, data, model, provider);
     const usage = data?.usage;
     const inputTokens = usage?.prompt_tokens ?? null;
     const outputTokens = telemetry.completion_tokens;
@@ -1461,11 +1469,8 @@ export async function runBenchmarkPipeline({
         api_output_tokens: result.output_tokens, api_total_tokens: result.total_tokens,
         cost_usd: result.cost_usd, tool_calls: result.tool_calls,
       });
-      if (probe) {
-        target.passed = target.valid_answer && !target.reasoning_present &&
-          (target.reasoning_tokens === 0 || target.reasoning_tokens === null);
-        if (!target.passed) abortRun("probe_failed");
-      } else if (!target.valid_answer) abortRun("invalid_answer");
+      if (probe) target.passed = target.valid_answer;
+      if (!target.valid_answer) abortRun(probe ? "probe_failed" : "invalid_answer");
       return result;
     }
 
