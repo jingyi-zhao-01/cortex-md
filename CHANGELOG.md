@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.9.0] - 2026-12-12
+
+### Added
+- **benchmarks**: add Step 2 leak-free 20-task 3-arm memory A/B eval suite and dry-run report
+
 ## [v0.8.0] - 2026-12-12
 
 ### Added
