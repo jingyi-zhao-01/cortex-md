@@ -67,6 +67,7 @@ impl Default for HitsParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecallParams {
+    pub task_id: Option<String>,
     pub query: String,
     #[serde(default)]
     pub domain: Option<String>,
@@ -96,6 +97,7 @@ impl Default for RecallParams {
     fn default() -> Self {
         Self {
             query: String::new(),
+            task_id: None,
             domain: None,
             cwd: None,
             repo: None,
@@ -115,6 +117,7 @@ impl Default for RecallParams {
 pub struct RecallItem {
     pub id: String,
     pub uri: String,
+    pub task_id: Option<String>,
     pub domain: String,
     pub category: String,
     pub title: String,
@@ -149,7 +152,12 @@ pub struct ReadResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WriteParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
     #[serde(default = "default_domain")]
     pub domain: String,
     #[serde(default = "default_category")]
@@ -376,10 +384,9 @@ impl ContextBackend for MockBackend {
         let mut filtered_low_score = 0usize;
         let mut scored: Vec<(usize, f64, f64, f64)> = Vec::new();
         for (idx, entry) in state.entries.iter().enumerate() {
-            if let Some(ref dom) = resolved_domain {
-                if entry.domain != *dom && entry.domain != "global" {
-                    continue;
-                }
+            if entry.domain != "global" && Some(entry.domain.as_str()) != resolved_domain.as_deref()
+            {
+                continue;
             }
 
             let haystack = format!(
@@ -472,6 +479,7 @@ impl ContextBackend for MockBackend {
             items.push(RecallItem {
                 id: entry.id.clone(),
                 uri: entry.uri.clone(),
+                task_id: None,
                 domain: entry.domain.clone(),
                 category: entry.category.clone(),
                 title: entry.title.clone(),
@@ -547,6 +555,9 @@ impl ContextBackend for MockBackend {
     }
 
     fn write(&self, params: WriteParams) -> Result<WriteResponse, String> {
+        if params.task_id.is_some() || params.scope.is_some() {
+            return Err("Mock backend does not support scoped writes".into());
+        }
         if params.title.trim().is_empty() {
             return Err("title must not be empty".to_string());
         }
@@ -694,6 +705,8 @@ mod tests {
 
         let w = backend
             .write(WriteParams {
+                scope: None,
+                task_id: None,
                 domain: "rust".into(),
                 category: "pattern".into(),
                 title: "Zero Tokio Socket".into(),

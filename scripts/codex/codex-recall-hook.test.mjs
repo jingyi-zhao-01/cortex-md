@@ -101,3 +101,27 @@ test("daemon failures exit silently", async () => {
   items = "timeout";
   assert.equal(await run("search memories", home, { CORTEX_MD_TIMEOUT_MS: "100" }), "");
 });
+
+test("drops conflicting metadata before Codex rendering", async () => {
+  const valid = { ...hit, domain: "project", uri: "domains/project/a.md", raw_vector_score: 1 };
+  items = [valid, { ...valid, domain: "foreign" }, { ...valid, id: "domains/foreign/a" },
+    { ...valid, path: "domains/foreign/a" }, { ...valid, uri: "cortex://foreign/a" }];
+  assert.equal(await run("search memories"), "");
+  const output = await run("search memories", join(home, "repo"));
+  assert.match(output, /domain=project \| 1 items/);
+  assert.doesNotMatch(output, /foreign/);
+});
+
+test("resolver reads the current store after import", async () => {
+  const {scopeFor} = await import("./codex-recall-hook.mjs");
+  const previous = process.env.CORTEX_MD_DIR;
+  try {
+    process.env.CORTEX_MD_DIR = home;
+    assert.equal(scopeFor(join(home, "repo")).domain, "project");
+    process.env.CORTEX_MD_DIR = join(home, "missing");
+    assert.equal(scopeFor(join(home, "repo")).domain, "repo");
+  } finally {
+    if (previous === undefined) delete process.env.CORTEX_MD_DIR;
+    else process.env.CORTEX_MD_DIR = previous;
+  }
+});

@@ -11,7 +11,8 @@ use cortex_algo::{
 };
 use cortex_store::markdown::{format_iso_utc, NoteInput};
 use cortex_store::{
-    AccessKind, ContextStore, DocHitStats, Embedder, HitStatsQuery, SearchHit, StoredDoc,
+    resolve_dispatch, AccessKind, ContextStore, Dispatch, DocHitStats, Embedder, HitStatsQuery,
+    SearchHit, StoredDoc,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -90,9 +91,50 @@ pub struct EngineBackend {
     source: String,
     store: Mutex<ContextStore>,
     logger: LocalLogger,
+    read_only: bool,
 }
 
+struct QueryVector(Vec<f32>);
+impl Embedder for QueryVector {
+    fn name(&self) -> &str {
+        "openrouter:qwen/qwen3-embedding-8b@512"
+    }
+    fn dims(&self) -> usize {
+        self.0.len()
+    }
+    fn embed(&self, _: &str) -> Vec<f32> {
+        self.0.clone()
+    }
+}
 impl EngineBackend {
+    fn dispatch(&self) -> Dispatch {
+        if self.source == "mcp" {
+            resolve_dispatch(&self.data_dir)
+        } else {
+            Dispatch::Unlinked
+        }
+    }
+
+    pub fn open_read_only(dir: &Path, vector: Option<Vec<f32>>) -> Result<Self, String> {
+        let embedder: Box<dyn Embedder> = match vector {
+            Some(v)
+                if v.len() == 512
+                    && v.iter().all(|x| x.is_finite())
+                    && v.iter().any(|x| *x != 0.) =>
+            {
+                Box::new(QueryVector(v))
+            }
+            Some(_) => return Err("expected nonzero finite 512-dimensional query".into()),
+            None => Box::<cortex_store::LocalHashEmbedder>::default(),
+        };
+        Ok(Self {
+            data_dir: dir.into(),
+            source: "readonly".into(),
+            store: Mutex::new(ContextStore::open_read_only(dir, embedder)?),
+            logger: LocalLogger::new(dir),
+            read_only: true,
+        })
+    }
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, String> {
         Self::open_with_source(data_dir, "cli")
     }
@@ -117,6 +159,7 @@ impl EngineBackend {
             source: source.into(),
             store: Mutex::new(store),
             logger,
+            read_only: false,
         })
     }
 
@@ -133,6 +176,7 @@ impl EngineBackend {
             source: source.into(),
             store: Mutex::new(store),
             logger,
+            read_only: false,
         })
     }
 
@@ -245,6 +289,7 @@ fn map_stored_doc(doc: StoredDoc) -> CandidateDoc {
     CandidateDoc {
         id: doc.id,
         uri: doc.uri,
+        task_id: doc.task_id,
         domain: doc.domain,
         category: doc.category,
         title: doc.title,
@@ -318,8 +363,38 @@ impl ContextBackend for EngineBackend {
         }
     }
 
-    fn recall(&self, params: RecallParams) -> Result<RecallResponse, String> {
+    fn recall(&self, mut params: RecallParams) -> Result<RecallResponse, String> {
         let total_started = Instant::now();
+        // Only a dedicated stdio process has a session identity. Never inherit a daemon launcher's task.
+        if self.source != "cli" && !self.read_only {
+            match self.dispatch() {
+                Dispatch::Active { domain, task } => {
+                    if params.domain.as_ref().is_some_and(|d| d != &domain) {
+                        return Err("Domain conflicts with active dispatch".into());
+                    }
+                    if params.task_id.as_ref().is_some_and(|id| id != &task) {
+                        return Err("task_id conflicts with active dispatch".into());
+                    }
+                    params.domain = Some(domain);
+                    params.task_id = Some(task);
+                }
+                _ if params.task_id.is_some() => {
+                    return Err("Task recall requires a verified per-session dispatch".into())
+                }
+                Dispatch::Conflict => params.domain = Some("global".into()),
+                Dispatch::Unlinked => {}
+            }
+        }
+        let task_id = params.task_id.as_deref();
+        if task_id.is_some_and(|id| {
+            id.is_empty()
+                || id.len() > 128
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        }) {
+            return Err("Invalid task_id".into());
+        }
         let candidate_pool = (params.limit.max(8) * 6).clamp(32, 200);
         let recall_cfg = load_recall_config(&self.data_dir);
         let effective_max_tier = resolve_max_tier(params.max_tier.as_deref(), &recall_cfg)?;
@@ -328,7 +403,7 @@ impl ContextBackend for EngineBackend {
             (vector_timeout_ms > 0).then(|| Duration::from_millis(vector_timeout_ms));
 
         let (
-            aliases_val,
+            resolved,
             bm25_hits,
             bm25_ms,
             vector_hits,
@@ -343,21 +418,43 @@ impl ContextBackend for EngineBackend {
                 .map_err(|e| format!("Store lock error: {e}"))?;
 
             let aliases_val = store.load_aliases_json();
+            let aliases_cfg: AliasesConfig =
+                serde_json::from_value(aliases_val).unwrap_or_default();
+            let resolved = resolve_domain(
+                &DomainContext {
+                    domain: params.domain.clone(),
+                    repo: params.repo.clone(),
+                    bot: params.bot.clone(),
+                    group: params.group.clone(),
+                    cwd: params.cwd.clone(),
+                },
+                &aliases_cfg,
+            );
+
+            let scope = resolved.domain.as_deref();
 
             let t_bm25 = Instant::now();
-            let bm25_raw = match store.search_bm25(&params.query, candidate_pool, None) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.logger.log_error("recall.bm25", &e);
-                    return Err(e);
-                }
-            };
+            let bm25_raw =
+                match store.search_bm25_for_task(&params.query, candidate_pool, scope, task_id) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if !self.read_only {
+                            self.logger.log_error("recall.bm25", &e);
+                        }
+                        return Err(e);
+                    }
+                };
             let bm25_ms = t_bm25.elapsed().as_secs_f64() * 1000.0;
 
             let t_vec = Instant::now();
             let (vector_raw, vector_degraded, vector_fallback_reason) = match store
-                .search_vector_with_timeout(&params.query, candidate_pool, None, vector_timeout)
-            {
+                .search_vector_for_task(
+                    &params.query,
+                    candidate_pool,
+                    scope,
+                    task_id,
+                    vector_timeout,
+                ) {
                 Ok(v) => (v, false, None),
                 Err(reason) => (Vec::new(), true, Some(reason)),
             };
@@ -379,13 +476,15 @@ impl ContextBackend for EngineBackend {
             let docs = match store.get_docs_with_access(&ids) {
                 Ok(d) => d,
                 Err(e) => {
-                    self.logger.log_error("recall.fetch", &e);
+                    if !self.read_only {
+                        self.logger.log_error("recall.fetch", &e);
+                    }
                     return Err(e);
                 }
             };
 
             (
-                aliases_val,
+                resolved,
                 map_search_hits(bm25_raw),
                 bm25_ms,
                 map_search_hits(vector_raw),
@@ -397,18 +496,6 @@ impl ContextBackend for EngineBackend {
         };
 
         let t_algo = Instant::now();
-        let aliases_cfg: AliasesConfig = serde_json::from_value(aliases_val).unwrap_or_default();
-        let resolved = resolve_domain(
-            &DomainContext {
-                domain: params.domain.clone(),
-                repo: params.repo.clone(),
-                bot: params.bot.clone(),
-                group: params.group.clone(),
-                cwd: params.cwd.clone(),
-            },
-            &aliases_cfg,
-        );
-
         let mut docs_by_id: HashMap<String, CandidateDoc> = HashMap::with_capacity(docs.len());
         for doc in docs {
             let mapped = map_stored_doc(doc);
@@ -426,6 +513,7 @@ impl ContextBackend for EngineBackend {
             vector_hits: &vector_hits,
             docs_by_id: &docs_by_id,
             current_domain: resolved.domain.as_deref(),
+            task_id,
             related_domains: &resolved.related_domains,
             now_ms: now_epoch_ms(),
             limit: params.limit,
@@ -448,6 +536,7 @@ impl ContextBackend for EngineBackend {
                 id: item.id,
                 uri: item.uri,
                 domain: item.domain,
+                task_id: item.task_id,
                 category: item.category,
                 title: item.title,
                 tier: item.tier.as_str().to_string(),
@@ -460,7 +549,7 @@ impl ContextBackend for EngineBackend {
             })
             .collect();
 
-        if params.record_exposure && !items.is_empty() {
+        if !self.read_only && params.record_exposure && !items.is_empty() {
             let exposed_ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
             if let Ok(mut store) = self.store.lock() {
                 if let Err(e) = store.record_exposure(&exposed_ids) {
@@ -479,23 +568,44 @@ impl ContextBackend for EngineBackend {
         let total_ms = total_started.elapsed().as_secs_f64() * 1000.0;
         let context_text = format_relevant_context(&items);
 
-        self.logger.log_recall(&RecallLogEvent {
-            source: &self.source,
-            domain: resolved.domain.as_deref(),
-            query: &params.query,
-            bm25_ms,
-            vector_ms,
-            vector_degraded,
-            vector_fallback_reason: vector_fallback_reason.as_deref(),
-            algo_ms,
-            total_ms,
-            hits: items.len(),
-            filtered_low_score,
-            used_tokens: assembled.stats.used_tokens,
-            max_tokens: assembled.stats.max_tokens,
-            tier_counts: &tier_counts,
+        if !self.read_only {
+            self.logger.log_recall(&RecallLogEvent {
+                source: &self.source,
+                domain: resolved.domain.as_deref(),
+                query: &params.query,
+                bm25_ms,
+                vector_ms,
+                vector_degraded,
+                vector_fallback_reason: vector_fallback_reason.as_deref(),
+                algo_ms,
+                total_ms,
+                hits: items.len(),
+                filtered_low_score,
+                used_tokens: assembled.stats.used_tokens,
+                max_tokens: assembled.stats.max_tokens,
+                tier_counts: &tier_counts,
+            });
+        }
+        let store = self.store.lock().map_err(|_| "locked")?;
+        if store.denied() != 0 {
+            return Err("denied SQL operation".into());
+        }
+        let candidates = self.read_only.then(|| {
+            bm25_hits
+                .iter()
+                .chain(&vector_hits)
+                .enumerate()
+                .filter_map(|(i, hit)| {
+                    let d = docs_by_id.get(&hit.id)?;
+                    Some(json!({
+                        "source": if i < bm25_hits.len() { "bm25" } else { "vector" },
+                        "id": d.id, "uri": d.uri, "domain": d.domain, "title": d.title,
+                        "category": d.category, "l0": d.l0, "l1": d.l1,
+                        "score": hit.score, "updated_at_ms": d.updated_at_ms
+                    }))
+                })
+                .collect::<Vec<_>>()
         });
-
         Ok(RecallResponse {
             context_text,
             items,
@@ -518,6 +628,14 @@ impl ContextBackend for EngineBackend {
                 "algo_ms": algo_ms,
                 "total_ms": total_ms,
                 "domain_source": resolved.source,
+                "engine_version": env!("CARGO_PKG_VERSION"),
+                "embedder_model": store.embedder_name(),
+                "embedder_dims": store.embedder_dims(),
+                "vector_hits": vector_hits.len(),
+                "bm25_hits": bm25_hits.len(),
+                "candidates": candidates,
+                "read_only": self.read_only,
+                "denied_sql": store.denied(),
                 "backend": "engine",
             }),
             latency_ms: total_ms,
@@ -542,6 +660,19 @@ impl ContextBackend for EngineBackend {
             }
         };
 
+        if self.source != "cli" {
+            let allowed = match self.dispatch() {
+                Dispatch::Active { domain, task } => {
+                    (domain == doc.domain && doc.task_id.as_ref().is_none_or(|id| id == &task))
+                        || (doc.domain == "global" && doc.task_id.is_none())
+                }
+                Dispatch::Conflict => doc.domain == "global" && doc.task_id.is_none(),
+                Dispatch::Unlinked => doc.task_id.is_none(),
+            };
+            if !allowed {
+                return Err("Task entry is outside the active dispatch".into());
+            }
+        }
         if let Err(e) = store.record_read(&doc.id) {
             self.logger.log_error("read.record_read", &e);
         }
@@ -563,6 +694,20 @@ impl ContextBackend for EngineBackend {
             .lock()
             .map_err(|e| format!("Store lock error: {e}"))?;
         let target = domain.unwrap_or("global");
+        let target = target.trim().trim_matches('/');
+        let project = target
+            .strip_prefix("domains/")
+            .unwrap_or(target)
+            .split('/')
+            .next()
+            .unwrap_or_default();
+        match self.dispatch() {
+            Dispatch::Active { domain, .. } if project != domain && project != "global" => {
+                return Err("Domain conflicts with active dispatch".into())
+            }
+            Dispatch::Conflict if project != "global" => return Err("Invalid dispatch".into()),
+            _ => {}
+        }
         match store.get_domain_index(target) {
             Ok(text) => Ok(text),
             Err(e) => {
@@ -587,7 +732,29 @@ impl ContextBackend for EngineBackend {
             tags: params.tags,
             author: params.author,
         };
-        let receipt = match store.write_note(&note, params.direct) {
+        let task = match params.scope.as_deref() {
+            None => params.task_id.is_some(),
+            Some("task") => true,
+            Some("project")
+                if params.task_id.is_none()
+                    && !note.domain.trim().is_empty()
+                    && note.domain.trim() != "global" =>
+            {
+                false
+            }
+            Some("global") if params.task_id.is_none() && note.domain == "global" => false,
+            _ => return Err("Invalid or inconsistent write scope, domain or task_id".into()),
+        };
+        let result = if task {
+            // A shared daemon inherits its launcher's environment, never the current caller's.
+            if self.source != "mcp" {
+                return Err("Task writes require per-session MCP stdio".into());
+            }
+            store.write_task_note(&note, params.direct, params.task_id.as_deref())
+        } else {
+            store.write_note(&note, params.direct)
+        };
+        let receipt = match result {
             Ok(r) => r,
             Err(e) => {
                 self.logger.log_error("write", &e);
@@ -665,7 +832,22 @@ impl ContextBackend for EngineBackend {
         serde_json::to_value(&report).map_err(|e| format!("Failed to serialize audit report: {e}"))
     }
 
-    fn hits(&self, params: HitsParams) -> Result<Value, String> {
+    fn hits(&self, mut params: HitsParams) -> Result<Value, String> {
+        let scope = match self.dispatch() {
+            Dispatch::Active { domain, .. } => Some(domain),
+            Dispatch::Conflict => Some("global".into()),
+            Dispatch::Unlinked => None,
+        };
+        if let Some(domain) = scope {
+            if params
+                .domain
+                .as_ref()
+                .is_some_and(|d| d != &domain && d != "global")
+            {
+                return Err("Domain conflicts with active dispatch".into());
+            }
+            params.domain.get_or_insert(domain);
+        }
         let items = self.hit_stats(&params)?;
         Ok(json!({
             "items": items,

@@ -72,6 +72,7 @@ fn test_e2e_engine_lifecycle_actr_and_audit() {
     // Multi-domain writes: global + backend + frontend, including near-duplicate & stale vs fresh events
     let w_global = engine
         .write(WriteParams {
+            scope: None, task_id: None,
             domain: "global".into(),
             category: "preference".into(),
             title: "Rust Error Handling Style".into(),
@@ -87,6 +88,7 @@ fn test_e2e_engine_lifecycle_actr_and_audit() {
 
     let w_be_1 = engine
         .write(WriteParams {
+            scope: None, task_id: None,
             domain: "backend".into(),
             category: "decision".into(),
             title: "SQLite WAL Mode Concurrency".into(),
@@ -102,6 +104,8 @@ fn test_e2e_engine_lifecycle_actr_and_audit() {
     // Near-duplicate backend doc
     let _w_be_dup = engine
         .write(WriteParams {
+            scope: None,
+            task_id: None,
             domain: "backend".into(),
             category: "decision".into(),
             title: "SQLite WAL Concurrency Settings".into(),
@@ -116,6 +120,8 @@ fn test_e2e_engine_lifecycle_actr_and_audit() {
 
     let _w_fe = engine
         .write(WriteParams {
+            scope: None,
+            task_id: None,
             domain: "frontend".into(),
             category: "pattern".into(),
             title: "React Virtualized List Pattern".into(),
@@ -706,6 +712,8 @@ fn e2e_min_score_relevance_gate_and_config_override() {
 
     backend
         .write(WriteParams {
+            scope: None,
+            task_id: None,
             domain: "maintainance".into(),
             category: "experience".into(),
             title: "Arch Linux AUR yay pacman".into(),
@@ -720,6 +728,8 @@ fn e2e_min_score_relevance_gate_and_config_override() {
 
     backend
         .write(WriteParams {
+            scope: None,
+            task_id: None,
             domain: "maintainance".into(),
             category: "experience".into(),
             title: "PostgreSQL vacuum tuning".into(),
@@ -880,6 +890,8 @@ fn test_vector_timeout_and_error_degrade_cleanly_to_bm25_with_telemetry() {
     slow_backend.init().unwrap();
     slow_backend
         .write(WriteParams {
+            scope: None,
+            task_id: None,
             domain: "infra".into(),
             category: "experience".into(),
             title: "Vector Timeout Fallback Guide".into(),
@@ -973,6 +985,8 @@ fn test_max_tier_l1_never_emits_l2_and_respects_max_tokens() {
     for i in 0..4 {
         backend
             .write(WriteParams {
+                scope: None,
+                task_id: None,
                 domain: "ops".into(),
                 category: "experience".into(),
                 title: format!("Disclosure Cap Note {i}"),
@@ -1029,4 +1043,55 @@ fn test_max_tier_l1_never_emits_l2_and_respects_max_tokens() {
         .unwrap();
     assert!(tight.stats["used_tokens"].as_u64().unwrap_or(u64::MAX) <= 120);
     assert!(tight.items.iter().all(|i| i.tier != "l2"));
+}
+
+#[test]
+fn recall_scopes_both_searches_before_ranking() {
+    let tmp = TempDir::new("scope");
+    let engine = EngineBackend::open_with_options(tmp.path(), "cli", Some("local")).unwrap();
+    for dir in ["domains/a", "domains/b", "global"] {
+        let path = tmp.path().join(dir);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("policy.md"), "partition retry verification").unwrap();
+    }
+    fs::write(
+        tmp.path().join("domains/b/mislabeled.md"),
+        "---\ndomain: global\n---\npartition retry verification",
+    )
+    .unwrap();
+    engine.sync().unwrap();
+    for score in [0.0, 0.65] {
+        for scope in [None, Some("global"), Some("a")] {
+            let r = engine
+                .recall(RecallParams {
+                    domain: scope.map(str::to_owned),
+                    query: "partition retry verification".into(),
+                    min_score: Some(score),
+                    ..Default::default()
+                })
+                .unwrap();
+            let project = scope == Some("a");
+            assert_eq!(r.items.len(), 1 + usize::from(project));
+            assert!(r.context_text.contains("global/policy"));
+            assert_eq!(r.context_text.contains("domains/a/"), project);
+            assert!(!r.context_text.contains("domains/b/"));
+        }
+    }
+}
+
+#[test]
+fn daemon_cannot_bind_task_writes_to_its_launcher() {
+    let dir = TempDir::new("daemon-write");
+    let backend = EngineBackend::open_with_options(dir.path(), "daemon", Some("local")).unwrap();
+    for direct in [true, false] {
+        let params = serde_json::from_value(json!({
+            "scope": "task", "domain": "strategy-tester", "direct": direct,
+            "title": "shadow", "l0": "shadow only"
+        }))
+        .unwrap();
+        assert_eq!(
+            backend.write(params).unwrap_err(),
+            "Task writes require per-session MCP stdio"
+        );
+    }
 }

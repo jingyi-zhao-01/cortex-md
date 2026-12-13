@@ -27,6 +27,10 @@ fn tool_definitions() -> Value {
                         "type": "string",
                         "description": "Optional explicit domain scope (falls back to global)."
                     },
+                    "task_id": {
+                        "type": "string",
+                        "description": "Optional consistency check against active stdio dispatch. Shared daemon rejects task IDs."
+                    },
                     "cwd": {
                         "type": "string",
                         "description": "Optional current working directory for domain resolution."
@@ -110,7 +114,11 @@ fn tool_definitions() -> Value {
             "description": "Persist a new structured context entry (L0 summary, L1 overview, L2 details).",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
+                    "scope": {"type": "string", "enum": ["task", "project", "global"],
+                        "description": "Task scope requires the dispatch project domain and per-session stdio."},
+                    "task_id": {"type": "string", "description": "Optional consistency check only. Requests task scope."},
                     "title": {
                         "type": "string",
                         "description": "Short descriptive title for the entry."
@@ -226,6 +234,12 @@ fn dispatch_tool_call(backend: &dyn ContextBackend, params: &Value) -> Value {
         .cloned()
         .unwrap_or_else(|| json!({}));
 
+    if args
+        .get("task_id")
+        .is_some_and(|id| !id.is_string() || !matches!(name, "context_recall" | "context_write"))
+    {
+        return tool_err("Invalid or unsupported task_id".into());
+    }
     match name {
         "context_recall" => {
             let parsed: RecallParams = match serde_json::from_value(args) {
@@ -261,6 +275,12 @@ fn dispatch_tool_call(backend: &dyn ContextBackend, params: &Value) -> Value {
             }
         }
         "context_write" => {
+            if ["task_id", "scope"]
+                .iter()
+                .any(|key| args.get(key).is_some_and(Value::is_null))
+            {
+                return tool_err("scope and task_id must be strings when present".into());
+            }
             let parsed: WriteParams = match serde_json::from_value(args) {
                 Ok(p) => p,
                 Err(e) => return tool_err(format!("Invalid context_write arguments: {e}")),

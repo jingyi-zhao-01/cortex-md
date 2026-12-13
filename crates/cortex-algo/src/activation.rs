@@ -116,6 +116,7 @@ mod tests {
     fn sample_doc(category: &str, updated_at_ms: i64, accesses: Vec<AccessEvent>) -> CandidateDoc {
         CandidateDoc {
             id: "doc-1".into(),
+            task_id: None,
             uri: "viking://mem/doc-1".into(),
             domain: "cortex".into(),
             category: category.into(),

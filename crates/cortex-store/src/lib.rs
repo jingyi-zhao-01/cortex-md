@@ -1,4 +1,6 @@
 pub mod db;
+mod dispatch;
+pub use dispatch::{resolve_dispatch, Dispatch};
 pub mod embeddings;
 pub mod inbox;
 pub mod markdown;
@@ -52,6 +54,7 @@ pub struct AccessRecord {
 pub struct StoredDoc {
     pub id: String,
     pub uri: String,
+    pub task_id: Option<String>,
     pub domain: String,
     pub category: String,
     pub title: String,
@@ -303,6 +306,20 @@ impl ContextStore {
         &self.db_path
     }
 
+    pub fn open_read_only(data_dir: &Path, embedder: Box<dyn Embedder>) -> Result<Self, String> {
+        let db_path = data_dir.join(".index/context.sqlite");
+        let db = ContextDb::open_read_only(&db_path)?;
+        Ok(Self {
+            data_dir: data_dir.into(),
+            db_path,
+            db,
+            embedder: Arc::from(embedder),
+        })
+    }
+    pub fn denied(&self) -> usize {
+        self.db.denied()
+    }
+
     pub fn embedder_name(&self) -> &str {
         self.embedder.name()
     }
@@ -375,6 +392,7 @@ impl ContextStore {
         let mut pending_embed_docs: Vec<StoredDoc> = Vec::with_capacity(embed_batch_size);
         let mut pending_embed_texts: Vec<String> = Vec::with_capacity(embed_batch_size);
         let mut pending_db_docs: Vec<StoredDoc> = Vec::with_capacity(DB_UPSERT_CHUNK_SIZE);
+        let mut task_backfill = Vec::new();
         let mut migrated_access_ids: Vec<(String, String)> = Vec::new();
 
         let mut added = 0usize;
@@ -384,11 +402,14 @@ impl ContextStore {
 
         for mut doc in parsed_docs {
             match existing_meta.get(&doc.id) {
-                Some((prev_hash, prev_model, _, prev_uri))
+                Some((prev_hash, prev_model, prev_task, prev_uri))
                     if prev_hash == &doc.content_hash
                         && prev_model == &embed_model_name
                         && prev_uri == &doc.uri =>
                 {
+                    if prev_task != &doc.task_id {
+                        task_backfill.push((doc.id, doc.content_hash, doc.task_id));
+                    }
                     unchanged += 1;
                 }
                 Some((prev_hash, prev_model, _, _))
@@ -470,6 +491,10 @@ impl ContextStore {
         if !pending_db_docs.is_empty() {
             self.db.upsert_docs_batch(&pending_db_docs)?;
             pending_db_docs.clear();
+        }
+
+        if !task_backfill.is_empty() {
+            self.db.backfill_tasks(&task_backfill)?;
         }
 
         // Migrate access_log BEFORE deleting old rows so hit history is preserved across moves.
@@ -585,15 +610,27 @@ impl ContextStore {
         Ok(())
     }
 
+    /// Search global plus the selected project. None searches global only.
     pub fn search_bm25(
         &self,
         query: &str,
         limit: usize,
         domain: Option<&str>,
     ) -> Result<Vec<SearchHit>, String> {
-        self.db.search_bm25(query, limit, domain)
+        self.search_bm25_for_task(query, limit, domain, None)
     }
 
+    pub fn search_bm25_for_task(
+        &self,
+        query: &str,
+        limit: usize,
+        domain: Option<&str>,
+        task_id: Option<&str>,
+    ) -> Result<Vec<SearchHit>, String> {
+        self.db.search_bm25_for_task(query, limit, domain, task_id)
+    }
+
+    /// Same scope as search_bm25, applied before the candidate limit.
     pub fn search_vector(
         &self,
         query: &str,
@@ -612,6 +649,17 @@ impl ContextStore {
         query: &str,
         limit: usize,
         domain: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<SearchHit>, String> {
+        self.search_vector_for_task(query, limit, domain, None, timeout)
+    }
+
+    pub fn search_vector_for_task(
+        &self,
+        query: &str,
+        limit: usize,
+        domain: Option<&str>,
+        task_id: Option<&str>,
         timeout: Option<Duration>,
     ) -> Result<Vec<SearchHit>, String> {
         let qvec = match (timeout, self.embedder.is_remote()) {
@@ -636,7 +684,8 @@ impl ContextStore {
             }
             (t, _) => self.embedder.try_embed_query(query, t)?,
         };
-        self.db.search_vector(&qvec, limit, domain)
+        self.db
+            .search_vector_for_task(&qvec, limit, domain, task_id)
     }
 
     pub fn get_doc(&self, id: &str) -> Result<Option<StoredDoc>, String> {
@@ -668,12 +717,7 @@ impl ContextStore {
 
     pub fn get_domain_index(&self, scope: &str) -> Result<String, String> {
         let rel_dir = resolve_index_scope(scope)?;
-        let index_path = self.data_dir.join(&rel_dir).join("INDEX.md");
-        if let Ok(content) = fs::read_to_string(&index_path) {
-            return Ok(content);
-        }
-
-        // Dynamic fallback from DB for scopes without a materialized INDEX.md yet.
+        // Legacy INDEX.md may contain task titles. Render the general view from scoped rows.
         let prefix = format!("{rel_dir}/");
         let all_docs = self.db.get_all_index_docs()?;
         let hit_counts = self.db.get_all_hit_counts()?;
@@ -718,6 +762,22 @@ impl ContextStore {
         } else {
             write_inbox_note(&self.data_dir, note)
         }
+    }
+
+    pub fn write_task_note(
+        &self,
+        note: &NoteInput,
+        direct: bool,
+        claimed: Option<&str>,
+    ) -> Result<WriteReceipt, String> {
+        let task = match resolve_dispatch(&self.data_dir) {
+            Dispatch::Active { domain, task } if domain == note.domain => task,
+            _ => return Err("No unique active dispatch verified for this project".into()),
+        };
+        if claimed.is_some_and(|id| id != task) {
+            return Err("task_id conflicts with active dispatch".into());
+        }
+        inbox::write_note(&self.data_dir, note, direct, Some(&task))
     }
 
     pub fn list_inbox(&self) -> Result<Vec<(String, StoredDoc)>, String> {
@@ -977,20 +1037,22 @@ mod tests {
         assert_eq!(report.total, 3);
 
         // CJK 2-char search: "算法"
-        let h_algo = store.search_bm25("算法", 5, None).expect("bm25 算法");
+        let h_algo = store.search_bm25("算法", 5, Some("cs")).expect("bm25 算法");
         assert!(!h_algo.is_empty(), "expected hit for 算法");
         let top_algo = store.get_doc(&h_algo[0].id).unwrap().unwrap();
         assert_eq!(top_algo.domain, "cs");
 
         // CJK 2-char search: "期权"
-        let h_opt = store.search_bm25("期权", 5, None).expect("bm25 期权");
+        let h_opt = store
+            .search_bm25("期权", 5, Some("quant"))
+            .expect("bm25 期权");
         assert!(!h_opt.is_empty(), "expected hit for 期权");
         let top_opt = store.get_doc(&h_opt[0].id).unwrap().unwrap();
         assert_eq!(top_opt.domain, "quant");
 
         // camelCase & snake_case identifier search
         let h_camel = store
-            .search_bm25("computeImpliedVol", 5, None)
+            .search_bm25("computeImpliedVol", 5, Some("quant"))
             .expect("bm25 camelCase");
         assert!(!h_camel.is_empty());
         assert_eq!(
@@ -999,7 +1061,7 @@ mod tests {
         );
 
         let h_snake = store
-            .search_bm25("shortest_path_dijkstra", 5, None)
+            .search_bm25("shortest_path_dijkstra", 5, Some("cs"))
             .expect("bm25 snake_case");
         assert!(!h_snake.is_empty());
         assert_eq!(store.get_doc(&h_snake[0].id).unwrap().unwrap().domain, "cs");
@@ -1011,7 +1073,7 @@ mod tests {
 
         // Exact Float32 vector cosine search
         let v_hits = store
-            .search_vector("欧式期权定价与波动率", 5, None)
+            .search_vector("欧式期权定价与波动率", 5, Some("quant"))
             .expect("vector search");
         assert!(!v_hits.is_empty());
         assert_eq!(
@@ -1020,11 +1082,26 @@ mod tests {
         );
         assert!(v_hits[0].score > 0.0);
 
+        let global = store.search_vector("算法", 5, None).unwrap();
+        assert_eq!(global.len(), 1);
+        assert_eq!(
+            store.get_doc(&global[0].id).unwrap().unwrap().domain,
+            "global"
+        );
+        assert!(store
+            .search_bm25("computeImpliedVol", 5, None)
+            .unwrap()
+            .is_empty());
+
         // Domain filter
         let v_cs = store
             .search_vector("算法", 5, Some("cs"))
             .expect("vector search domain");
-        assert_eq!(v_cs.len(), 1);
+        assert_eq!(v_cs.len(), 2);
+        assert_eq!(
+            store.get_doc(&v_cs[1].id).unwrap().unwrap().domain,
+            "global"
+        );
         assert_eq!(store.get_doc(&v_cs[0].id).unwrap().unwrap().domain, "cs");
 
         // f32 encode/decode round-trip
@@ -1144,6 +1221,18 @@ mod tests {
 
         let db = ContextDb::open(db_path.as_ref()).expect("verify db");
         assert_eq!(db.get_all_docs(None).unwrap().len(), 40);
+    }
+
+    #[test]
+    fn tagged_inbox_promotion_preserves_scope() {
+        let tmp = TempDirGuard::new("tagged-inbox");
+        let path = tmp.path().join("inbox/note.md");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let raw = "---\ndomain: strategy-tester\ntask_id: job_alpha\n---\nshadow only";
+        fs::write(&path, raw).unwrap();
+        assert!(promote_inbox_note(tmp.path(), "note.md", Some("arrow")).is_err());
+        let note = promote_inbox_note(tmp.path(), "note.md", None).unwrap();
+        assert_eq!(fs::read_to_string(note.path).unwrap(), raw);
     }
 
     #[test]
@@ -1473,7 +1562,9 @@ mod tests {
         // Verify directory-path FTS5 weighting finds doc by folder name ("hyprland", "aws")
         let bm25_hypr = store.search_bm25("hyprland", 5, None).unwrap();
         assert_eq!(bm25_hypr[0].id, "global/preferences/hyprland/blur");
-        let bm25_aws = store.search_bm25("aws", 5, None).unwrap();
+        let bm25_aws = store
+            .search_bm25("aws", 5, Some("strategy-tester"))
+            .unwrap();
         assert_eq!(
             bm25_aws[0].id,
             "domains/strategy-tester/entities/aws/iam-role"

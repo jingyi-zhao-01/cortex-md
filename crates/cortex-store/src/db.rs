@@ -13,9 +13,14 @@ use std::path::Path;
 
 pub const DB_UPSERT_CHUNK_SIZE: usize = 1000;
 
-pub type DocSyncMetaMap = HashMap<String, (String, String, String, String)>;
+pub type DocSyncMetaMap = HashMap<String, (String, String, Option<String>, String)>;
 
+use std::sync::{
+    atomic::{AtomicUsize, Ordering as AtomicOrdering},
+    Arc,
+};
 pub struct ContextDb {
+    denied: Arc<AtomicUsize>,
     conn: Connection,
 }
 
@@ -60,7 +65,8 @@ impl ContextDb {
                 embed_model TEXT NOT NULL,
                 embedding BLOB,
                 created_at_ms INTEGER NOT NULL,
-                updated_at_ms INTEGER NOT NULL
+                updated_at_ms INTEGER NOT NULL,
+                task_id TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_docs_domain ON docs (domain);
@@ -89,7 +95,52 @@ impl ContextDb {
         )
         .map_err(|e| format!("failed to initialize sqlite schema: {e}"))?;
 
-        Ok(Self { conn })
+        // Legacy rows have unknown scope until sync reparses frontmatter. NULL means verified untagged.
+        if !conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('docs') WHERE name='task_id')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|e| e.to_string())?
+        {
+            conn.execute_batch("ALTER TABLE docs ADD COLUMN task_id TEXT DEFAULT ''")
+                .map_err(|e| format!("failed to migrate task scope: {e}"))?;
+        }
+        Ok(Self {
+            conn,
+            denied: Default::default(),
+        })
+    }
+
+    pub fn denied(&self) -> usize {
+        self.denied.load(AtomicOrdering::Relaxed)
+    }
+
+    pub fn open_read_only(path: &Path) -> Result<Self, String> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| e.to_string())?;
+        // Connect the FTS virtual table before authorizing queries. SQLite internally
+        // requests schema privileges when first connecting a virtual table.
+        conn.execute_batch("PRAGMA query_only=ON; SELECT * FROM docs_fts LIMIT 0")
+            .map_err(|e| e.to_string())?;
+        let denied = Arc::new(AtomicUsize::new(0));
+        let counter = denied.clone();
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Select
+            | AuthAction::Read { .. }
+            | AuthAction::Function { .. }
+            | AuthAction::Pragma {
+                pragma_name: "data_version",
+                ..
+            } => Authorization::Allow,
+            _ => {
+                counter.fetch_add(1, AtomicOrdering::Relaxed);
+                Authorization::Deny
+            }
+        }));
+        Ok(Self { conn, denied })
     }
 
     pub fn upsert_doc(&mut self, doc: &StoredDoc) -> Result<(), String> {
@@ -114,11 +165,11 @@ impl ContextDb {
                         "INSERT OR REPLACE INTO docs (
                             id, uri, domain, category, title, l0, l1, l2, tags_json,
                             tokens_uri, tokens_l0, tokens_l1, tokens_l2,
-                            content_hash, embed_model, embedding, created_at_ms, updated_at_ms
+                            content_hash, embed_model, embedding, created_at_ms, updated_at_ms, task_id
                          ) VALUES (
                             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
                             ?10, ?11, ?12, ?13,
-                            ?14, ?15, ?16, ?17, ?18
+                            ?14, ?15, ?16, ?17, ?18, ?19
                          )",
                     )
                     .map_err(|e| format!("failed to prepare upsert doc: {e}"))?;
@@ -197,6 +248,7 @@ impl ContextDb {
                             emb_blob,
                             doc.created_at_ms,
                             doc.updated_at_ms,
+                            doc.task_id,
                         ])
                         .map_err(|e| format!("failed to upsert doc {}: {e}", doc.id))?;
 
@@ -325,7 +377,7 @@ impl ContextDb {
             .prepare(
                 "SELECT id, uri, domain, category, title, l0, l1, l2, tags_json,
                         tokens_uri, tokens_l0, tokens_l1, tokens_l2,
-                        content_hash, embed_model, embedding, created_at_ms, updated_at_ms
+                        content_hash, embed_model, embedding, created_at_ms, updated_at_ms, task_id
                  FROM docs WHERE id = ?1",
             )
             .map_err(|e| format!("failed to prepare get_doc_by_id: {e}"))?;
@@ -341,7 +393,7 @@ impl ContextDb {
             .prepare(
                 "SELECT id, uri, domain, category, title, l0, l1, l2, tags_json,
                         tokens_uri, tokens_l0, tokens_l1, tokens_l2,
-                        content_hash, embed_model, embedding, created_at_ms, updated_at_ms
+                        content_hash, embed_model, embedding, created_at_ms, updated_at_ms, task_id
                  FROM docs WHERE id = ?1 OR uri = ?1 LIMIT 1",
             )
             .map_err(|e| format!("failed to prepare get_doc_by_id_or_uri: {e}"))?;
@@ -358,7 +410,7 @@ impl ContextDb {
                 .prepare(
                     "SELECT id, uri, domain, category, title, l0, l1, l2, tags_json,
                             tokens_uri, tokens_l0, tokens_l1, tokens_l2,
-                            content_hash, embed_model, embedding, created_at_ms, updated_at_ms
+                            content_hash, embed_model, embedding, created_at_ms, updated_at_ms, task_id
                      FROM docs WHERE domain = ?1 ORDER BY updated_at_ms DESC, id ASC",
                 )
                 .map_err(|e| format!("failed to prepare get_all_docs(domain): {e}"))?;
@@ -373,7 +425,7 @@ impl ContextDb {
                 .prepare(
                     "SELECT id, uri, domain, category, title, l0, l1, l2, tags_json,
                             tokens_uri, tokens_l0, tokens_l1, tokens_l2,
-                            content_hash, embed_model, embedding, created_at_ms, updated_at_ms
+                            content_hash, embed_model, embedding, created_at_ms, updated_at_ms, task_id
                      FROM docs ORDER BY updated_at_ms DESC, id ASC",
                 )
                 .map_err(|e| format!("failed to prepare get_all_docs: {e}"))?;
@@ -406,11 +458,11 @@ impl ContextDb {
         Ok(map)
     }
 
-    /// Returns `id -> (content_hash, embed_model, domain, uri)` for incremental & move-aware sync.
+    /// Returns `id -> (content_hash, embed_model, task_id, uri)` for incremental & move-aware sync.
     pub fn get_doc_meta_for_sync(&self) -> Result<DocSyncMetaMap, String> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, content_hash, embed_model, domain, uri FROM docs")
+            .prepare("SELECT id, content_hash, embed_model, task_id, uri FROM docs")
             .map_err(|e| format!("failed to prepare get_doc_meta_for_sync: {e}"))?;
         let rows = stmt
             .query_map([], |r| {
@@ -419,7 +471,7 @@ impl ContextDb {
                     (
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(3)?,
                         r.get::<_, String>(4)?,
                     ),
                 ))
@@ -427,10 +479,29 @@ impl ContextDb {
             .map_err(|e| format!("failed to query get_doc_meta_for_sync: {e}"))?;
         let mut map = HashMap::new();
         for row in rows {
-            let (id, quad) = row.map_err(|e| format!("failed to read doc meta row: {e}"))?;
-            map.insert(id, quad);
+            let (id, meta) = row.map_err(|e| format!("failed to read doc meta row: {e}"))?;
+            map.insert(id, meta);
         }
         Ok(map)
+    }
+
+    // Only repair metadata for unchanged content. A concurrent writer may already have replaced it.
+    pub(crate) fn backfill_tasks(
+        &mut self,
+        rows: &[(String, String, Option<String>)],
+    ) -> Result<(), String> {
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut update = tx
+                .prepare("UPDATE docs SET task_id=?3 WHERE id=?1 AND content_hash=?2")
+                .map_err(|e| e.to_string())?;
+            for (id, hash, task) in rows {
+                update
+                    .execute(params![id, hash, task])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())
     }
 
     /// Fetches the stored embedding vector for a single doc ID (used for move-aware sync reuse).
@@ -481,8 +552,8 @@ impl ContextDb {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, uri, domain, category, title, l0, tags_json, created_at_ms, updated_at_ms
-                 FROM docs ORDER BY updated_at_ms DESC, id ASC",
+                "SELECT id, uri, domain, category, title, l0, tags_json, created_at_ms, updated_at_ms, task_id
+                 FROM docs WHERE task_id IS NULL ORDER BY updated_at_ms DESC, id ASC",
             )
             .map_err(|e| format!("failed to prepare get_all_index_docs: {e}"))?;
         let rows = stmt
@@ -505,6 +576,7 @@ impl ContextDb {
                     embedding: None,
                     created_at_ms: row.get(7)?,
                     updated_at_ms: row.get(8)?,
+                    task_id: row.get(9)?,
                     accesses: Vec::new(),
                 })
             })
@@ -555,7 +627,7 @@ impl ContextDb {
                     d.updated_at_ms
              FROM docs d
              LEFT JOIN access_log a ON a.doc_id = d.id
-             WHERE (?1 IS NULL OR d.category = ?1)
+             WHERE d.task_id IS NULL AND (?1 IS NULL OR d.category = ?1)
                AND (?2 IS NULL OR d.domain = ?2)
              GROUP BY d.id, d.uri, d.domain, d.category, d.title, d.updated_at_ms",
         );
@@ -612,8 +684,8 @@ impl ContextDb {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, uri, domain, category, title, l0, tags_json, created_at_ms, updated_at_ms
-                 FROM docs WHERE domain = ?1 ORDER BY updated_at_ms DESC, id ASC",
+                "SELECT id, uri, domain, category, title, l0, tags_json, created_at_ms, updated_at_ms, task_id
+                 FROM docs WHERE task_id IS NULL AND domain = ?1 ORDER BY updated_at_ms DESC, id ASC",
             )
             .map_err(|e| format!("failed to prepare get_domain_index_docs: {e}"))?;
         let rows = stmt
@@ -636,6 +708,7 @@ impl ContextDb {
                     embedding: None,
                     created_at_ms: row.get(7)?,
                     updated_at_ms: row.get(8)?,
+                    task_id: row.get(9)?,
                     accesses: Vec::new(),
                 })
             })
@@ -650,6 +723,16 @@ impl ContextDb {
         limit: usize,
         domain: Option<&str>,
     ) -> Result<Vec<SearchHit>, String> {
+        self.search_bm25_for_task(query, limit, domain, None)
+    }
+
+    pub fn search_bm25_for_task(
+        &self,
+        query: &str,
+        limit: usize,
+        domain: Option<&str>,
+        task_id: Option<&str>,
+    ) -> Result<Vec<SearchHit>, String> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -659,54 +742,30 @@ impl ContextDb {
         }
 
         let mut hits = Vec::new();
-        if let Some(d) = domain {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT doc_id, bm25(docs_fts, 0.0, 0.0, 4.0, 3.0, 2.0, 1.0, 2.5) AS rank
-                     FROM docs_fts
-                     WHERE docs_fts MATCH ?1 AND domain = ?2
-                     ORDER BY rank ASC
-                     LIMIT ?3",
-                )
-                .map_err(|e| format!("failed to prepare search_bm25(domain): {e}"))?;
-            let rows = stmt
-                .query_map(params![fts_query, d, limit as i64], |r| {
-                    let id: String = r.get(0)?;
-                    let rank: f64 = r.get(1)?;
-                    Ok(SearchHit {
-                        id,
-                        score: (-rank).max(0.0),
-                    })
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT doc_id, bm25(docs_fts, 0.0, 0.0, 4.0, 3.0, 2.0, 1.0, 2.5) AS rank
+                 FROM docs_fts
+                 WHERE docs_fts MATCH ?1 AND domain IN (?2, 'global')
+                   AND EXISTS (SELECT 1 FROM docs d WHERE d.id = docs_fts.doc_id AND d.domain = docs_fts.domain
+                     AND (d.task_id IS NULL OR (d.domain != 'global' AND d.task_id = ?4)))
+                 ORDER BY rank ASC
+                 LIMIT ?3",
+            )
+            .map_err(|e| format!("failed to prepare search_bm25(domain): {e}"))?;
+        let rows = stmt
+            .query_map(params![fts_query, domain, limit as i64, task_id], |r| {
+                let id: String = r.get(0)?;
+                let rank: f64 = r.get(1)?;
+                Ok(SearchHit {
+                    id,
+                    score: (-rank).max(0.0),
                 })
-                .map_err(|e| format!("failed to execute search_bm25(domain): {e}"))?;
-            for row in rows {
-                hits.push(row.map_err(|e| format!("failed to read bm25 hit: {e}"))?);
-            }
-        } else {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT doc_id, bm25(docs_fts, 0.0, 0.0, 4.0, 3.0, 2.0, 1.0, 2.5) AS rank
-                     FROM docs_fts
-                     WHERE docs_fts MATCH ?1
-                     ORDER BY rank ASC
-                     LIMIT ?2",
-                )
-                .map_err(|e| format!("failed to prepare search_bm25: {e}"))?;
-            let rows = stmt
-                .query_map(params![fts_query, limit as i64], |r| {
-                    let id: String = r.get(0)?;
-                    let rank: f64 = r.get(1)?;
-                    Ok(SearchHit {
-                        id,
-                        score: (-rank).max(0.0),
-                    })
-                })
-                .map_err(|e| format!("failed to execute search_bm25: {e}"))?;
-            for row in rows {
-                hits.push(row.map_err(|e| format!("failed to read bm25 hit: {e}"))?);
-            }
+            })
+            .map_err(|e| format!("failed to execute search_bm25(domain): {e}"))?;
+        for row in rows {
+            hits.push(row.map_err(|e| format!("failed to read bm25 hit: {e}"))?);
         }
 
         Ok(hits)
@@ -717,6 +776,16 @@ impl ContextDb {
         query_vec: &[f32],
         limit: usize,
         domain: Option<&str>,
+    ) -> Result<Vec<SearchHit>, String> {
+        self.search_vector_for_task(query_vec, limit, domain, None)
+    }
+
+    pub fn search_vector_for_task(
+        &self,
+        query_vec: &[f32],
+        limit: usize,
+        domain: Option<&str>,
+        task_id: Option<&str>,
     ) -> Result<Vec<SearchHit>, String> {
         if limit == 0 || query_vec.is_empty() {
             return Ok(Vec::new());
@@ -739,52 +808,29 @@ impl ContextDb {
             }
         };
 
-        if let Some(d) = domain {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT id, embedding FROM docs WHERE embedding IS NOT NULL AND domain = ?1",
-                )
-                .map_err(|e| format!("failed to prepare search_vector(domain): {e}"))?;
-            let mut rows = stmt
-                .query(params![d])
-                .map_err(|e| format!("failed to query search_vector(domain): {e}"))?;
-            while let Some(row) = rows
-                .next()
-                .map_err(|e| format!("failed to iterate search_vector(domain): {e}"))?
-            {
-                let id: String = row
-                    .get(0)
-                    .map_err(|e| format!("failed to read vector id: {e}"))?;
-                let blob = row
-                    .get_ref(1)
-                    .map_err(|e| format!("failed to read vector blob: {e}"))?
-                    .as_blob()
-                    .map_err(|e| format!("invalid vector blob: {e}"))?;
-                score_row(id, blob);
-            }
-        } else {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id, embedding FROM docs WHERE embedding IS NOT NULL")
-                .map_err(|e| format!("failed to prepare search_vector: {e}"))?;
-            let mut rows = stmt
-                .query([])
-                .map_err(|e| format!("failed to query search_vector: {e}"))?;
-            while let Some(row) = rows
-                .next()
-                .map_err(|e| format!("failed to iterate search_vector: {e}"))?
-            {
-                let id: String = row
-                    .get(0)
-                    .map_err(|e| format!("failed to read vector id: {e}"))?;
-                let blob = row
-                    .get_ref(1)
-                    .map_err(|e| format!("failed to read vector blob: {e}"))?
-                    .as_blob()
-                    .map_err(|e| format!("invalid vector blob: {e}"))?;
-                score_row(id, blob);
-            }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, embedding FROM docs WHERE embedding IS NOT NULL AND domain IN (?1, 'global')
+                  AND (task_id IS NULL OR (domain != 'global' AND task_id = ?2))",
+            )
+            .map_err(|e| format!("failed to prepare search_vector(domain): {e}"))?;
+        let mut rows = stmt
+            .query(params![domain, task_id])
+            .map_err(|e| format!("failed to query search_vector(domain): {e}"))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| format!("failed to iterate search_vector(domain): {e}"))?
+        {
+            let id: String = row
+                .get(0)
+                .map_err(|e| format!("failed to read vector id: {e}"))?;
+            let blob = row
+                .get_ref(1)
+                .map_err(|e| format!("failed to read vector blob: {e}"))?
+                .as_blob()
+                .map_err(|e| format!("invalid vector blob: {e}"))?;
+            score_row(id, blob);
         }
 
         hits.sort_by(|a, b| {
@@ -951,6 +997,7 @@ impl ContextDb {
                             SUM(CASE WHEN a.event_type = 'read' THEN 1 ELSE 0 END) AS reads
                      FROM docs d
                      INNER JOIN access_log a ON a.doc_id = d.id AND a.ts_ms >= ?1
+                     WHERE d.task_id IS NULL
                      GROUP BY d.id, d.uri, d.domain, d.category, d.title
                      ORDER BY exposes DESC, reads DESC, d.id ASC",
                 )
@@ -980,6 +1027,7 @@ impl ContextDb {
                             SUM(CASE WHEN a.event_type = 'read' THEN 1 ELSE 0 END) AS reads
                      FROM docs d
                      INNER JOIN access_log a ON a.doc_id = d.id
+                     WHERE d.task_id IS NULL
                      GROUP BY d.id, d.uri, d.domain, d.category, d.title
                      ORDER BY exposes DESC, reads DESC, d.id ASC",
                 )
@@ -1032,6 +1080,29 @@ fn row_to_stored_doc(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredDoc> {
         embedding,
         created_at_ms: row.get(16)?,
         updated_at_ms: row.get(17)?,
+        task_id: row.get(18)?,
         accesses: Vec::new(),
     })
+}
+
+#[cfg(test)]
+#[test]
+fn read_only_denies_even_equal_count_writes() {
+    let path = std::env::temp_dir().join(format!("deny-{}.sqlite", std::process::id()));
+    let db = ContextDb::open(&path).unwrap();
+    db.conn
+        .execute_batch("INSERT INTO access_log VALUES (1,'a','exposure',1)")
+        .unwrap();
+    drop(db);
+    let db = ContextDb::open_read_only(&path).unwrap();
+    for sql in [
+        "INSERT INTO access_log VALUES(2,'a','exposure',2)",
+        "UPDATE access_log SET ts_ms=2",
+        "DELETE FROM access_log",
+    ] {
+        assert!(db.conn.execute_batch(sql).is_err());
+    }
+    assert_eq!(db.denied(), 3);
+    drop(db);
+    fs::remove_file(path).unwrap();
 }

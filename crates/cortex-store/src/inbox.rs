@@ -128,23 +128,28 @@ fn generate_unique_note_id(note: &NoteInput, ts_ms: i64) -> (String, String) {
 
 /// Atomically writes a note into `<data_dir>/inbox/`.
 pub fn write_inbox_note(data_dir: &Path, note: &NoteInput) -> Result<WriteReceipt, String> {
-    let ts_ms = now_epoch_ms();
-    let now_iso = format_iso_utc(ts_ms);
-    let (id, filename) = generate_unique_note_id(note, ts_ms);
-    let rendered = render_memory_markdown(&id, note, &now_iso);
-    let inbox_dir = data_dir.join("inbox");
-    let path = atomic_write_file(&inbox_dir, &filename, &rendered)?;
-
-    Ok(WriteReceipt { id, path, filename })
+    write_note(data_dir, note, false, None)
 }
 
-/// Atomically writes a note directly into `<data_dir>/global/` or `<data_dir>/domains/<domain>/`.
 pub fn write_direct_note(data_dir: &Path, note: &NoteInput) -> Result<WriteReceipt, String> {
+    write_note(data_dir, note, true, None)
+}
+
+pub(crate) fn write_note(
+    data_dir: &Path,
+    note: &NoteInput,
+    direct: bool,
+    task: Option<&str>,
+) -> Result<WriteReceipt, String> {
     let ts_ms = now_epoch_ms();
     let now_iso = format_iso_utc(ts_ms);
     let (id, filename) = generate_unique_note_id(note, ts_ms);
-    let rendered = render_memory_markdown(&id, note, &now_iso);
-    let target_dir = domain_dir(data_dir, &note.domain);
+    let rendered = crate::markdown::render_scoped_markdown(&id, note, &now_iso, task);
+    let target_dir = if direct {
+        domain_dir(data_dir, &note.domain)
+    } else {
+        data_dir.join("inbox")
+    };
     let path = atomic_write_file(&target_dir, &filename, &rendered)?;
 
     Ok(WriteReceipt { id, path, filename })
@@ -232,6 +237,9 @@ pub fn promote_inbox_note(
             }
         });
 
+    if doc.task_id.is_some() && dest_domain != doc.domain {
+        return Err("Cannot move a task-bound inbox note to another domain".into());
+    }
     let content_to_write = if dest_domain != doc.domain {
         let now_iso = format_iso_utc(now_epoch_ms());
         let updated_note = NoteInput {

@@ -48,6 +48,7 @@ pub struct TierTokens {
 pub struct CandidateDoc {
     pub id: String,
     pub uri: String,
+    pub task_id: Option<String>,
     pub domain: String,
     pub category: String,
     pub title: String,
@@ -107,6 +108,7 @@ pub struct AssembleRequest<'a> {
     pub vector_hits: &'a [RankedHit],
     pub docs_by_id: &'a HashMap<String, CandidateDoc>,
     pub current_domain: Option<&'a str>,
+    pub task_id: Option<&'a str>,
     pub related_domains: &'a [String],
     pub now_ms: i64,
     pub limit: usize,
@@ -124,6 +126,7 @@ pub struct AssembleRequest<'a> {
 pub struct AssembledItem {
     pub id: String,
     pub uri: String,
+    pub task_id: Option<String>,
     pub domain: String,
     pub category: String,
     pub title: String,
@@ -177,8 +180,7 @@ pub fn rank_and_assemble(req: &AssembleRequest<'_>) -> AssembleOutput {
     }
 
     let mut filtered_below_min_score = 0usize;
-    let (bm25_filtered, vector_filtered): (Vec<RankedHit>, Vec<RankedHit>) = if req.min_score > 0.0
-    {
+    let (mut bm25, mut vector): (Vec<RankedHit>, Vec<RankedHit>) = if req.min_score > 0.0 {
         let has_vector_hits = !req.vector_hits.is_empty();
         let mut all_ids: HashSet<&str> =
             HashSet::with_capacity(raw_bm25_by_id.len() + raw_vector_by_id.len());
@@ -215,9 +217,28 @@ pub fn rank_and_assemble(req: &AssembleRequest<'_>) -> AssembleOutput {
         (req.bm25_hits.to_vec(), req.vector_hits.to_vec())
     };
 
+    // Check stored metadata as well as canonical paths before fusion, even for related domains.
+    let in_scope = |hit: &RankedHit| {
+        req.docs_by_id.get(&hit.id).is_some_and(|doc| {
+            (doc.domain == "global" || Some(doc.domain.as_str()) == req.current_domain)
+                && doc
+                    .task_id
+                    .as_deref()
+                    .is_none_or(|id| doc.domain != "global" && Some(id) == req.task_id)
+                && [&doc.id, &doc.uri].iter().all(|path| {
+                    path.strip_prefix("domains/").is_none_or(|rest| {
+                        doc.domain != "global"
+                            && rest.split('/').next() == Some(doc.domain.as_str())
+                    })
+                })
+        })
+    };
+    bm25.retain(in_scope);
+    vector.retain(in_scope);
+
     let mut ranked_lists: HashMap<String, Vec<RankedHit>> = HashMap::with_capacity(2);
-    ranked_lists.insert("bm25".to_string(), bm25_filtered);
-    ranked_lists.insert("vector".to_string(), vector_filtered);
+    ranked_lists.insert("bm25".to_string(), bm25);
+    ranked_lists.insert("vector".to_string(), vector);
 
     let mut weights: HashMap<String, f64> = HashMap::with_capacity(2);
     weights.insert("bm25".to_string(), req.bm25_weight);
@@ -377,6 +398,7 @@ pub fn rank_and_assemble(req: &AssembleRequest<'_>) -> AssembleOutput {
                 id: doc.id.clone(),
                 uri: doc.uri.clone(),
                 domain: doc.domain.clone(),
+                task_id: doc.task_id.clone(),
                 category: doc.category.clone(),
                 title: doc.title.clone(),
                 tier: sel.tier,
@@ -467,6 +489,7 @@ mod tests {
 
             let doc = CandidateDoc {
                 id: id.clone(),
+                task_id: None,
                 uri: format!("viking://cortex/{category}/{id}.md"),
                 domain,
                 category,
@@ -509,6 +532,7 @@ mod tests {
             vector_hits: &vector,
             docs_by_id: &docs,
             current_domain: Some("cortex"),
+            task_id: None,
             related_domains: &related,
             now_ms,
             limit: 12,
@@ -527,6 +551,7 @@ mod tests {
         assert!(!out.items.is_empty());
         assert!(out.stats.used_tokens <= req.max_tokens);
         for item in &out.items {
+            assert!(matches!(item.domain.as_str(), "cortex" | "global"));
             if item.category == "event" {
                 assert!(item.tier <= Tier::L0);
             }
@@ -558,7 +583,8 @@ mod tests {
     #[test]
     fn min_score_gate_filters_low_relevance_and_keeps_matching_subset() {
         let now_ms = 1_750_000_000_000_i64;
-        let (_, _, docs) = build_synthetic_corpus(4, now_ms);
+        let (_, _, mut docs) = build_synthetic_corpus(4, now_ms);
+        docs.get_mut("doc-01").unwrap().domain = "cortex".into();
 
         // Case 1: Unrelated chitchat — low vector similarity, no BM25 hits -> 0 items
         let low_vec = vec![
@@ -580,6 +606,7 @@ mod tests {
             vector_hits: &low_vec,
             docs_by_id: &docs,
             current_domain: Some("cortex"),
+            task_id: None,
             related_domains: &[],
             now_ms,
             limit: 8,
@@ -631,6 +658,7 @@ mod tests {
             vector_hits: &mixed_vec,
             docs_by_id: &docs,
             current_domain: Some("cortex"),
+            task_id: None,
             related_domains: &[],
             now_ms,
             limit: 8,
@@ -661,6 +689,7 @@ mod tests {
             vector_hits: &[],
             docs_by_id: &docs,
             current_domain: Some("cortex"),
+            task_id: None,
             related_domains: &[],
             now_ms,
             limit: 8,
@@ -684,6 +713,7 @@ mod tests {
 
         // Generous budget that would normally allow L2 bodies, capped at L1.
         let out_l1 = rank_and_assemble(&AssembleRequest {
+            task_id: None,
             bm25_hits: &bm25,
             vector_hits: &vector,
             docs_by_id: &docs,
@@ -707,6 +737,7 @@ mod tests {
 
         // Tight budget under max_tier=L1 must still strictly respect max_tokens.
         let out_tight = rank_and_assemble(&AssembleRequest {
+            task_id: None,
             bm25_hits: &bm25,
             vector_hits: &vector,
             docs_by_id: &docs,
@@ -732,6 +763,7 @@ mod tests {
 
         // max_tier=L0 caps everything at L0 or lower.
         let out_l0 = rank_and_assemble(&AssembleRequest {
+            task_id: None,
             bm25_hits: &bm25,
             vector_hits: &vector,
             docs_by_id: &docs,

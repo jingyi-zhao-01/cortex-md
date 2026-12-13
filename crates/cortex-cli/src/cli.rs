@@ -36,9 +36,13 @@ pub enum Command {
         embed: Option<String>,
     },
     Recall {
+        read_only: bool,
+        no_record_exposure: bool,
+        query_vector_stdin: bool,
         query: String,
         dir: Option<PathBuf>,
         domain: Option<String>,
+        task_id: Option<String>,
         max_tokens: usize,
         limit: usize,
         min_score: Option<f64>,
@@ -146,7 +150,7 @@ USAGE:\n\
 COMMANDS:\n\
   init      [--dir <path>]\n\
   sync      [--dir <path>] [--embed <openrouter|local>]\n\
-  recall    <query> [--dir <path>] [--domain <d>] [--max-tokens <n>] [--limit <n>] [--min-score <f64>] [--max-tier <l0|l1|l2>] [--embed <openrouter|local>] [--json]\n\
+  recall    <query> [--dir <path>] [--domain <d>] [--task-id <id>] [--max-tokens <n>] [--limit <n>] [--min-score <f64>] [--max-tier <l0|l1|l2>] [--no-record-exposure] [--read-only [--query-vector-stdin]] [--embed <openrouter|local>] [--json]\n\
   read      <id> [--dir <path>] [--json]\n\
   index     [--dir <path>] [--domain <d>]\n\
   write     --title <t> --l0 <summary> [--dir <path>] [--domain <d>] [--category <c>]\n\
@@ -303,9 +307,12 @@ where
             Ok(Command::Sync { dir, embed })
         }
         "recall" => {
+            let (mut read_only, mut no_record_exposure, mut query_vector_stdin) =
+                (false, false, false);
             let mut query_parts: Vec<String> = Vec::new();
             let mut dir = None;
             let mut domain = None;
+            let mut task_id = None;
             let mut max_tokens = 2000usize;
             let mut limit = 8usize;
             let mut min_score = None;
@@ -317,6 +324,7 @@ where
                 match rest[i].as_str() {
                     "--dir" => dir = Some(PathBuf::from(next_value(rest, &mut i, "--dir")?)),
                     "--domain" => domain = Some(next_value(rest, &mut i, "--domain")?),
+                    "--task-id" => task_id = Some(next_value(rest, &mut i, "--task-id")?),
                     "--max-tokens" => {
                         let v = next_value(rest, &mut i, "--max-tokens")?;
                         max_tokens = parse_usize(&v, "--max-tokens")?;
@@ -329,6 +337,9 @@ where
                         let v = next_value(rest, &mut i, "--min-score")?;
                         min_score = Some(parse_f64(&v, "--min-score")?);
                     }
+                    "--read-only" => read_only = true,
+                    "--no-record-exposure" => no_record_exposure = true,
+                    "--query-vector-stdin" => query_vector_stdin = true,
                     "--max-tier" => {
                         let v = next_value(rest, &mut i, "--max-tier")?;
                         let tier = cortex_algo::Tier::parse_max_tier(&v)?;
@@ -347,9 +358,13 @@ where
                 return Err("recall requires a <query> argument".to_string());
             }
             Ok(Command::Recall {
+                read_only,
+                no_record_exposure,
+                query_vector_stdin,
                 query: query_parts.join(" "),
                 dir,
                 domain,
+                task_id,
                 max_tokens,
                 limit,
                 min_score,
@@ -865,9 +880,13 @@ mod tests {
             ])
             .unwrap(),
             Command::Recall {
+                read_only: false,
+                no_record_exposure: false,
+                query_vector_stdin: false,
                 query: "rust daemon".into(),
                 dir: Some(PathBuf::from("/tmp/c")),
                 domain: Some("infra".into()),
+                task_id: None,
                 max_tokens: 1200,
                 limit: 5,
                 min_score: Some(0.35),
