@@ -125,9 +125,19 @@ args = ["mcp", "--shared", "--idle-secs", "1800"]
 CORTEX_MD_HOME = "/path/to/your/.cortex-md"
 ```
 
-**Optional Codex auto-recall** requires Node.js and the running shared daemon.
-Run `install -Dm755 scripts/codex/codex-recall-hook.mjs ~/.local/share/cortex-md/codex-recall-hook.mjs`
-and append this group to `hooks.UserPromptSubmit` in `~/.codex/hooks.json`, preserving existing groups.
+**Optional Codex auto-recall** uses Node.js (tested on Node 24) and the shared daemon.
+Install the hook with both helper modules.
+
+```bash
+install -Dm755 scripts/codex/codex-recall-hook.mjs ~/.local/share/cortex-md/codex-recall-hook.mjs
+install -m644 scripts/dispatch-domain.mjs scripts/recall-scope.mjs ~/.local/share/cortex-md/
+```
+
+When upgrading an existing store, back up the index and run `cortex-md sync`
+with the new binary before enabling recall. Unclassified entries stay hidden
+until sync populates their task metadata.
+
+Append this group to `hooks.UserPromptSubmit` in `~/.codex/hooks.json`, preserving existing groups.
 
 ```json
 {
@@ -140,9 +150,11 @@ and append this group to `hooks.UserPromptSubmit` in `~/.codex/hooks.json`, pres
 }
 ```
 
-The hook sends up to 1,000 prompt characters to `context_recall` over
+The hook sends up to 1,000 prompt characters to `context_recall`. General queries use
 `$CORTEX_MD_DIR/.index/cortex.sock` (default directory `~/.cortex-md`).
-The daemon's configured embedding provider may receive the query. Trivial prompts,
+For a verified Orca task, the hook starts a dedicated MCP process using
+`CORTEX_MD_BIN` (default `~/.local/bin/cortex-md`) to check the dispatch identity.
+The configured embedding provider may receive the query. Trivial prompts,
 empty results and daemon failures add no context. Override the defaults with
 `CORTEX_MD_MIN_SCORE` (0.65 unless configured), `CORTEX_MD_MAX_TOKENS` (1200),
 `CORTEX_MD_LIMIT` (6) and `CORTEX_MD_TIMEOUT_MS` (4500, capped at 5000).

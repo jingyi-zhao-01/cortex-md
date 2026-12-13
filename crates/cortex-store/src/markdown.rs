@@ -137,6 +137,7 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 
 #[derive(Default)]
 struct Frontmatter {
+    task_id: Option<String>,
     id: Option<String>,
     domain: Option<String>,
     category: Option<String>,
@@ -187,7 +188,7 @@ fn quote_yaml(val: &str) -> String {
         || val.contains('#')
         || val.contains('"')
         || val.contains('\'')
-        || val.contains('\n')
+        || val.contains(['\n', '\r'])
         || val.contains('[')
         || val.contains(']')
         || val.contains('{')
@@ -286,6 +287,7 @@ fn split_frontmatter(normalized: &str) -> (Frontmatter, &str) {
                     fm.id = Some(s);
                 }
             }
+            "task_id" => fm.task_id = Some(unquote_yaml(val)),
             "domain" => {
                 let s = unquote_yaml(val);
                 if !s.is_empty() {
@@ -596,6 +598,7 @@ pub fn parse_memory_markdown(raw: &str, rel_path: &str, mtime_ms: i64) -> Stored
 
     StoredDoc {
         id,
+        task_id: fm.task_id,
         uri: norm_path,
         domain,
         category,
@@ -616,6 +619,15 @@ pub fn parse_memory_markdown(raw: &str, rel_path: &str, mtime_ms: i64) -> Stored
 
 /// Renders a `NoteInput` into canonical frontmatter + `## Overview` + `## Details` Markdown.
 pub fn render_memory_markdown(id: &str, note: &NoteInput, now_iso: &str) -> String {
+    render_scoped_markdown(id, note, now_iso, None)
+}
+
+pub(crate) fn render_scoped_markdown(
+    id: &str,
+    note: &NoteInput,
+    now_iso: &str,
+    task: Option<&str>,
+) -> String {
     let domain = if note.domain.trim().is_empty() {
         "global"
     } else {
@@ -640,6 +652,9 @@ pub fn render_memory_markdown(id: &str, note: &NoteInput, now_iso: &str) -> Stri
     let mut out = String::new();
     out.push_str("---\n");
     out.push_str(&format!("id: {}\n", quote_yaml(id)));
+    if let Some(task) = task {
+        out.push_str(&format!("task_id: {}\n", quote_yaml(task)));
+    }
     out.push_str(&format!("domain: {}\n", quote_yaml(domain)));
     out.push_str(&format!("category: {}\n", quote_yaml(category)));
     out.push_str(&format!("title: {}\n", quote_yaml(title)));

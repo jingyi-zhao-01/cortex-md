@@ -78,9 +78,13 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         Command::Recall {
+            read_only,
+            no_record_exposure,
+            query_vector_stdin,
             query,
             dir,
             domain,
+            task_id,
             max_tokens,
             limit,
             min_score,
@@ -89,10 +93,27 @@ fn run() -> Result<(), String> {
             embed,
         } => {
             let data_dir = resolve_data_dir(dir.as_deref());
-            let backend = EngineBackend::open_with_options(&data_dir, "cli", embed.as_deref())?;
+            if query_vector_stdin && !read_only {
+                return Err("query vector requires --read-only".into());
+            }
+            let backend = if read_only {
+                if dir.is_none() || embed.as_deref().is_some_and(|v| v != "local") {
+                    return Err("read-only requires explicit --dir and offline embedding".into());
+                }
+                let vector = if query_vector_stdin {
+                    Some(serde_json::from_reader(std::io::stdin()).map_err(|_| "invalid vector")?)
+                } else {
+                    None
+                };
+                EngineBackend::open_read_only(&data_dir, vector)?
+            } else {
+                EngineBackend::open_with_options(&data_dir, "cli", embed.as_deref())?
+            };
             let resp = backend.recall(RecallParams {
+                record_exposure: !read_only && !no_record_exposure,
                 query,
                 domain,
+                task_id,
                 max_tokens,
                 limit,
                 min_score,
@@ -145,6 +166,8 @@ fn run() -> Result<(), String> {
             let data_dir = resolve_data_dir(dir.as_deref());
             let backend = EngineBackend::open_with_source(&data_dir, "cli")?;
             let resp = backend.write(WriteParams {
+                scope: None,
+                task_id: None,
                 domain,
                 category,
                 title,

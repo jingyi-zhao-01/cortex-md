@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+const helpers = existsSync(new URL("./dispatch-domain.mjs", import.meta.url)) ? "./" : "../";
+const { dispatchDir, dispatchScope } = await import(helpers + "dispatch-domain.mjs");
+const { inScope } = await import(helpers + "recall-scope.mjs");
 
 /**
  * Antigravity PreInvocation hook for cortex-md A/B testing.
@@ -33,10 +36,19 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-const CORTEX_BIN = process.env.CORTEX_MD_BIN || join(homedir(), ".local", "bin", "cortex-md");
-const RECALL_TIMEOUT_MS = Number(process.env.CORTEX_AB_TIMEOUT_MS) || 6000;
+let _DatabaseSync = null;
+try {
+  ({ DatabaseSync: _DatabaseSync } = await import("node:sqlite"));
+} catch {
+  _DatabaseSync = null;
+}
+
 const MAX_QUERY_CHARS = 1000;
 const MIN_QUERY_CHARS = 4;
+const DEFAULT_MAX_TOKENS = 600;
+const DEFAULT_LIMIT = 4;
+const DEFAULT_MAX_TIER = "l1";
+const CONTEXT_READ_TIP = "Tip: Call context_read(id) for full L2 details on L0/L1/uri entries.";
 
 // ---------------------------------------------------------------------------
 // Query sanitization (aligned with Antigravity / Orca PreInvocation inputs)
@@ -66,15 +78,37 @@ const ORCA_TIDY_UP_RE = /^Tidy-up:\s+tidy your memory using your chats since you
 const ORCA_FIRST_RUN_RE = /^## First run\s*\n+-\s*You are new\.\s+When Orca tells you that you were just created\b/i;
 const INTERNAL_ORCA_MAIL_RE = /^─{3,}\s*From:\s+/i;
 const SLASH_COMMAND_RE = /^\/[a-z][a-z0-9_-]*(?:\s|$)/i;
+const LEADING_MENTION_RE = /^(?:@(?:[a-z0-9_.\-\[\]\u4e00-\u9fa5]+)[,，:：\s]*)+/i;
+const MEMORY_INTENT_RE =
+  /上次|之前|记得|历史|以前|曾经|原来|怎么修|什么方案|什么原因|什么规则|决定|规则|约定|规范|偏好|为什么|为何|哪次|什么时候|回顾|复盘|记忆|memory|memories|last\s+time|before|remember|recall|history|previously|how\s+did\s+we|what\s+did\s+we|why\s+did\s+we|decision|rule|convention|preference/i;
+const SHORT_CONTEXT_FOLLOWUP_RE =
+  /^(?:(?:请|麻烦|那|那就|先|直接|快|帮忙|帮我)?(?:继续|开始|执行|处理|清理|合并|提交|推送|发布|测试|验证|检查|看看|看下|看一下|试一下|试试|改一下|修一下|弄一下|跑一下|同意|可以|好的|行|收到)(?:吧|一下|呗|呀|哈|呢|了)?|(?:你|你们)?(?:怎么看|觉得呢|觉得怎么样|有(?:什么)?(?:看法|想法|意见|建议))|(?:do|run|fix|clean|merge|ship|try|check|push|deploy)\s+(?:it|this|that)(?:\s+(?:now|please|pls))?|what\s+do\s+you\s+think|how\s+about\s+(?:it|this|that)|any\s+(?:thoughts|ideas|updates?)|sounds?\s+good|looks?\s+good(?:\s+to\s+me)?|go\s+ahead(?:\s+and\s+do\s+it)?)$/i;
 
 const TRIVIAL_ACKS = new Set([
-  "1", "2", "3", "0",
-  "ok", "okay", "k", "kk", "yes", "no", "y", "n", "yep", "yup", "nope",
-  "done", "thanks", "thank you", "thx", "ty", "lgtm", "sure", "got it",
-  "sounds good", "go", "go ahead", "continue", "proceed", "ack", "roger",
-  "好", "好的", "收到", "行", "嗯", "嗯嗯", "可以", "没问题", "了解", "明白",
-  "谢谢", "完成", "继续", "是的", "对", "好滴", "好哒", "辛苦了",
+  "1", "2", "3", "4", "5", "0",
+  "ok", "okay", "k", "kk", "yes", "no", "y", "n", "yep", "yup", "nope", "nah",
+  "done", "do it", "go", "go ahead", "go for it", "continue", "proceed", "carry on",
+  "thanks", "thank you", "thx", "ty", "lgtm", "looks good", "sounds good",
+  "sure", "got it", "understood", "noted", "ack", "roger", "agreed", "agree",
+  "approved", "approve", "ship it", "merge it", "clean up", "cleanup",
+  "wdyt", "thoughts", "any thoughts", "what do you think",
+  "好", "好的", "好滴", "好哒", "好呀", "好嘞", "收到", "行", "行吧", "嗯", "嗯嗯",
+  "可以", "同意", "赞同", "没问题", "了解", "明白", "知道了", "清楚了",
+  "谢谢", "感谢", "多谢", "辛苦", "辛苦了", "完成", "完成了", "搞定", "搞定了",
+  "继续", "开始", "开始吧", "执行", "执行吧", "做吧", "干吧", "上吧", "来吧", "走起",
+  "清理", "清理吧", "删吧", "合并", "合并吧", "提交", "提交吧",
+  "是的", "是", "对", "对的", "没错", "不是", "不用", "算了", "先不用", "暂停",
+  "你怎么看", "你觉得呢", "你觉得怎么样", "怎么看", "有什么看法", "有什么建议",
+  "看下", "看一下", "看看", "查一下", "检查一下", "试一下", "试试",
 ]);
+
+export function stripLeadingMentions(text) {
+  return String(text || "").replace(LEADING_MENTION_RE, "").trim();
+}
+
+export function hasMemoryIntent(text) {
+  return MEMORY_INTENT_RE.test(String(text || ""));
+}
 
 export function isInternalOrcaMail(text) {
   return INTERNAL_ORCA_MAIL_RE.test(String(text || "").trim());
@@ -85,15 +119,17 @@ export function isSlashCommand(text) {
 }
 
 export function isTrivialQuery(text) {
-  const normalized = String(text || "")
+  const normalized = stripLeadingMentions(text)
     .trim()
     .toLowerCase()
     .replace(/[\s.!?,。！？，、~～…]+$/g, "")
     .replace(/^[\s.!?,。！？，、~～…]+/g, "")
     .replace(/\s+/g, " ");
   if (!normalized) return true;
+  if (hasMemoryIntent(normalized)) return false;
   if (TRIVIAL_ACKS.has(normalized)) return true;
   if (/^[\d\s\p{P}\p{S}]+$/u.test(normalized)) return true;
+  if (normalized.length <= 24 && SHORT_CONTEXT_FOLLOWUP_RE.test(normalized)) return true;
   return false;
 }
 
@@ -150,10 +186,6 @@ export function sanitizeUserText(rawText) {
 // ---------------------------------------------------------------------------
 // Domain resolution via ~/.cortex-md/aliases.json
 // ---------------------------------------------------------------------------
-
-const SHARED_GROUP_RE = /shared\s+group\s+"([^"]+)"(?:\s+as\s+"([^"]+)")?/i;
-const PROMPT_AS_BOT_RE = /\bresponding\b[^\n]*?\bas\s+"([^"]+)"/i;
-const GENERIC_AS_BOT_RE = /(?:^|[\s,(])as\s+"([^"]+)"/i;
 
 function normalizeSlug(raw) {
   if (typeof raw !== "string") return null;
@@ -225,6 +257,7 @@ function loadDomainAliases(aliasesPath, homeDir = homedir()) {
     entries.push({
       domain: canonical,
       repos: toSet(spec.repos),
+      groupIds: toSet(spec.groupIds),
       groups: toSet(spec.groups),
       bots: toSet(spec.bots),
       cwdPrefixes: rawPrefixes.map((p) => expandHome(p, homeDir)).filter(Boolean),
@@ -260,9 +293,90 @@ function findGitRepoName(candidatePath, homeDir) {
   return null;
 }
 
-export function resolveDomain(ctx = {}, opts = {}) {
+function resolveOrcaGroupFromDb({ conversationId, orcaSessionId, homeDir, orcaConfigDir }) {
+  if (!_DatabaseSync) return null;
+  const cfgDir = orcaConfigDir || dispatchDir(homeDir);
+  if (!cfgDir || !cfgDir.startsWith("/")) return null;
+  const orchDbPath = join(cfgDir, "orchestration.db");
+  if (!existsSync(orchDbPath)) return null;
+
+  let memberSessionId =
+    typeof orcaSessionId === "string" && orcaSessionId.startsWith("bot-group-member-")
+      ? orcaSessionId
+      : null;
+
+  if (!memberSessionId && typeof conversationId === "string" && conversationId.trim()) {
+    const sessDbPath = join(cfgDir, "agent-session-domain.db");
+    if (existsSync(sessDbPath)) {
+      let db = null;
+      try {
+        db = new _DatabaseSync(sessDbPath, { readOnly: true, timeout: 50 });
+        db.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=50");
+        const rows = db
+          .prepare("SELECT session_id FROM agent_session_records WHERE adopted_native_id = ? LIMIT 2")
+          .all(conversationId.trim());
+        if (rows.length !== 1) return null;
+        const [row] = rows;
+        if (typeof row?.session_id === "string" && row.session_id.startsWith("bot-group-member-")) {
+          memberSessionId = row.session_id;
+        }
+      } catch {
+        // Fail open if SQLite is locked or schema differs
+      } finally {
+        try { db?.close(); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  if (!memberSessionId) return null;
+
+  let db = null;
+  try {
+    db = new _DatabaseSync(orchDbPath, { readOnly: true, timeout: 50 });
+    db.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=50");
+    const rows = db.prepare("SELECT id, record FROM bot_groups").all();
+    const parsed = [];
+    for (const row of rows) {
+      try {
+        const rec = JSON.parse(row.record);
+        if (rec && typeof rec === "object") {
+          parsed.push({ id: row.id || rec.id || null, rec });
+        }
+      } catch {
+        // ignore malformed JSON
+      }
+    }
+
+    for (const { id, rec } of parsed) {
+      if (Array.isArray(rec.members) && rec.members.some((m) => m && m.sessionId === memberSessionId)) {
+        return {
+          groupId: id,
+          folder: typeof rec.folder === "string" ? rec.folder : null,
+          name: typeof rec.name === "string" ? rec.name : null,
+          matchedBy: "session",
+        };
+      }
+    }
+  } catch {
+    return null;
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
+  return null;
+}
+
+export function resolveDomain(ctx, opts) {
+  return resolveScope(ctx, opts).domain;
+}
+
+export function resolveScope(ctx = {}, opts = {}) {
   const homeDir = opts.homeDir || homedir();
   const aliasesPath = opts.aliasesPath || join(getCortexHome(), "aliases.json");
+  const dispatch = dispatchScope(aliasesPath, ctx.conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID, ctx.orcaSessionId);
+  return dispatch ?? {domain: fallbackDomain(ctx, opts, homeDir, aliasesPath)};
+}
+
+function fallbackDomain(ctx, opts, homeDir, aliasesPath) {
   const aliases = loadDomainAliases(aliasesPath, homeDir);
 
   const rawPaths = [];
@@ -310,25 +424,35 @@ export function resolveDomain(ctx = {}, opts = {}) {
     }
   }
 
-  // 3. Shared group / bot signals in prompt
-  const promptText = String(ctx.promptText || "");
-  let group = null;
-  let bot = null;
-  const sharedMatch = promptText.match(SHARED_GROUP_RE);
-  if (sharedMatch) {
-    group = sharedMatch[1]?.trim() || null;
-    if (sharedMatch[2]) bot = sharedMatch[2].trim() || null;
-  }
-  if (!bot) {
-    const m = promptText.match(PROMPT_AS_BOT_RE) || promptText.match(GENERIC_AS_BOT_RE);
-    if (m) bot = m[1]?.trim() || null;
+  // 3. Structured group membership only.
+  if (opts.disableOrcaDbLookup !== true && ctx.disableOrcaDbLookup !== true) {
+    const envOrcaSessionId =
+      ctx.orcaSessionId !== undefined
+        ? ctx.orcaSessionId
+        : !ctx.conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID === ctx.conversationId
+          ? process.env.ORCA_AGENT_SESSION_ID || null
+          : null;
+    const orcaGroup = resolveOrcaGroupFromDb({
+      conversationId: ctx.conversationId || null,
+      orcaSessionId: envOrcaSessionId,
+      homeDir,
+      orcaConfigDir: opts.orcaConfigDir || ctx.orcaConfigDir,
+    });
+    if (orcaGroup) {
+      const folderStripped = orcaGroup.folder ? orcaGroup.folder.replace(/^group-/i, "") : null;
+      const resolved =
+        (orcaGroup.groupId &&
+          (matchAlias(aliases, "groupIds", orcaGroup.groupId) ||
+            matchAlias(aliases, "groups", orcaGroup.groupId))) ||
+        (orcaGroup.folder && matchAlias(aliases, "groups", orcaGroup.folder)) ||
+        (folderStripped && matchAlias(aliases, "groups", folderStripped)) ||
+        (orcaGroup.name && matchAlias(aliases, "groups", orcaGroup.name)) ||
+        normalizeSlug(folderStripped || orcaGroup.name || orcaGroup.groupId);
+      if (resolved) return resolved;
+    }
   }
 
-  if (group) {
-    return matchAlias(aliases, "groups", group) || normalizeSlug(group);
-  }
-
-  // 4. Bot home (~/.orca/bots/<bot>) or prompt bot name
+  // 4. Bot home
   const botsBase = join(homeDir, ".orca", "bots");
   for (const p of candidatePaths) {
     const segs = splitRelativeSegments(p, botsBase);
@@ -336,11 +460,7 @@ export function resolveDomain(ctx = {}, opts = {}) {
       return matchAlias(aliases, "bots", segs[0]) || normalizeSlug(segs[0]);
     }
   }
-  if (bot) {
-    return matchAlias(aliases, "bots", bot) || normalizeSlug(bot);
-  }
-
-  return null;
+  return "global";
 }
 
 // ---------------------------------------------------------------------------
@@ -387,25 +507,191 @@ function readLatestDaemonRssKb(cortexHome) {
   return null;
 }
 
-export function formatCortexContext(rawContextText, { domain, hits, usedTokens }) {
-  const text = String(rawContextText || "").trim();
-  if (!text || hits <= 0) return "";
-
-  const headerLine = `[cortex-md | A/B=B | domain=${domain || "global"} | ${hits} items | ${usedTokens} tok]`;
-  if (text.startsWith("<relevant-context>")) {
-    const inner = text.slice("<relevant-context>".length);
-    return `<!-- ab:cortex-md -->\n<relevant-context>\n${headerLine}${inner.startsWith("\n") ? inner : "\n" + inner}`;
-  }
-  return `<!-- ab:cortex-md -->\n<relevant-context>\n${headerLine}\n${text}\n</relevant-context>`;
+export function stripL2Details(rawText) {
+  if (typeof rawText !== "string" || !rawText) return "";
+  let text = rawText.replace(/\r\n/g, "\n");
+  // Strictly strip any L2 `## Details` / `### Details` section onward
+  text = text.replace(/(?:^|\n)\s*(?:---\s*\n\s*)?#{2,3}\s*Details\b[\s\S]*$/i, "");
+  // Strip leading `## Overview` boilerplate heading if present
+  text = text.replace(/^\s*#{2,3}\s*Overview\s*\n+/i, "");
+  // Compact excessive blank lines for concise L1 injection
+  text = text.replace(/\n{2,}/g, "\n").trim();
+  return text;
 }
 
-export async function runCortexRecall({ query, domain, config, cortexHome = getCortexHome() }) {
-  const maxTokens = Number.isFinite(Number(config?.maxTokens)) ? Number(config.maxTokens) : 1200;
-  const limit = Number.isFinite(Number(config?.limit)) ? Number(config.limit) : 8;
+function fitLineToBudget(baseLines, prefix, bodyText, buildCandidate, effectiveMaxTokens) {
+  const fullLine = prefix + bodyText;
+  if (estimateTokens(buildCandidate([...baseLines, fullLine])) <= effectiveMaxTokens) {
+    return { line: fullLine, truncated: false };
+  }
+
+  // Try truncating bodyText while preserving prefix (URI/ID).
+  const prefixOnly = prefix.trimEnd();
+  if (prefixOnly && estimateTokens(buildCandidate([...baseLines, prefixOnly + " …"])) <= effectiveMaxTokens) {
+    let lo = 0;
+    let hi = bodyText.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      let sliceEnd = mid;
+      const prevCode = bodyText.charCodeAt(sliceEnd - 1);
+      if (prevCode >= 0xd800 && prevCode <= 0xdbff) sliceEnd -= 1;
+      const candidateLine = prefix + bodyText.slice(0, sliceEnd).trimEnd() + "…";
+      if (estimateTokens(buildCandidate([...baseLines, candidateLine])) <= effectiveMaxTokens) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (lo > 0) {
+      let sliceEnd = lo;
+      const prevCode = bodyText.charCodeAt(sliceEnd - 1);
+      if (prevCode >= 0xd800 && prevCode <= 0xdbff) sliceEnd -= 1;
+      const truncatedBody = bodyText.slice(0, sliceEnd).trimEnd();
+      if (baseLines.length === 0 || truncatedBody.length >= 12) {
+        return { line: prefix + truncatedBody + "…", truncated: true };
+      }
+    }
+    return null;
+  }
+
+  // Only for the very first item: if even prefix + "…" overflows, truncate the full line.
+  if (baseLines.length === 0) {
+    let lo = 0;
+    let hi = fullLine.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      let sliceEnd = mid;
+      const prevCode = fullLine.charCodeAt(sliceEnd - 1);
+      if (prevCode >= 0xd800 && prevCode <= 0xdbff) sliceEnd -= 1;
+      const candidateLine = fullLine.slice(0, sliceEnd).trimEnd() + "…";
+      if (estimateTokens(buildCandidate([candidateLine])) <= effectiveMaxTokens) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (lo > 0) {
+      let sliceEnd = lo;
+      const prevCode = fullLine.charCodeAt(sliceEnd - 1);
+      if (prevCode >= 0xd800 && prevCode <= 0xdbff) sliceEnd -= 1;
+      return { line: fullLine.slice(0, sliceEnd).trimEnd() + "…", truncated: true };
+    }
+  }
+
+  return null;
+}
+
+export function formatCortexContext(
+  rawContextText,
+  { domain, taskId, hits, usedTokens, items = null, maxTokens = DEFAULT_MAX_TOKENS, maxTier = DEFAULT_MAX_TIER } = {},
+) {
+  const effectiveMaxTokens =
+    Number.isFinite(Number(maxTokens)) && Number(maxTokens) > 0 ? Math.floor(Number(maxTokens)) : DEFAULT_MAX_TOKENS;
+  const enforceL1Only = String(maxTier || DEFAULT_MAX_TIER).trim().toLowerCase() !== "l2";
+  const openChrome = `<!-- ab:cortex-md -->\n<relevant-context>\n`;
+  const closeChrome = `\n${CONTEXT_READ_TIP}\n</relevant-context>`;
+  const domainLabel = domain || "global";
+
+  const makeHeader = (n, tok) => `[cortex-md | A/B=B | domain=${domainLabel} | ${n} items | ${tok} tok]`;
+  const buildProvisional = (candidateLines) =>
+    `${openChrome}${makeHeader(candidateLines.length, effectiveMaxTokens)}\n${candidateLines.join("\n")}${closeChrome}`;
+
+  const chromeTokens = estimateTokens(`${openChrome}${makeHeader(99, effectiveMaxTokens)}\n${closeChrome}`);
+  if (effectiveMaxTokens - chromeTokens < 16) return "";
+
+  const lines = [];
+
+  if (Array.isArray(items)) {
+    for (const item of items) {
+      if (!inScope(item, domainLabel, taskId)) continue;
+      const category = item.category || "memory";
+      const rawTier = String(item.tier || "l1").toLowerCase();
+      const tier = enforceL1Only && rawTier === "l2" ? "l1" : rawTier;
+      const uri = item.uri || "";
+      const id = item.id || uri.replace(/\.md$/i, "");
+      const prefix = `- [${category}|${tier}] (${uri}) [id=${id}] `;
+      const bodyRaw = enforceL1Only ? stripL2Details(item.text || "") : String(item.text || "").trim();
+      const bodyCompact = bodyRaw.replace(/\n+/g, " | ").replace(/[ \t]{2,}/g, " ").trim();
+
+      const fitted = fitLineToBudget(lines, prefix, bodyCompact, buildProvisional, effectiveMaxTokens);
+      if (!fitted) break;
+      lines.push(fitted.line);
+      if (fitted.truncated) break;
+    }
+  } else {
+    if (taskId != null) return ""; // Raw text has no structured task provenance.
+    let text = String(rawContextText || "").trim();
+    if (!text || (typeof hits === "number" && hits <= 0)) return "";
+    text = text.replace(/^<!--\s*ab:cortex-md\s*-->\s*/i, "");
+    text = text.replace(/^<relevant-context>\s*/i, "").replace(/\s*<\/relevant-context>\s*$/i, "");
+    text = text.replace(/^\[cortex-md\s*\|[^\]]*\]\s*\n?/i, "");
+    text = text.replace(/(?:^|\n)Tip:\s*Call\s+context_read\(id\)[^\n]*$/im, "").trim();
+
+    // Split into entry blocks starting with `- [`
+    const rawEntries = text.split(/\n(?=-\s*\[)/).map((s) => s.trim()).filter(Boolean);
+    for (let entry of rawEntries) {
+      if (enforceL1Only) {
+        entry = stripL2Details(entry);
+        entry = entry.replace(/^(\-\s*\[[^|\]]+)\|l2\]/i, "$1|l1]");
+      }
+      entry = entry.replace(/\n+/g, " | ").replace(/[ \t]{2,}/g, " ").trim();
+      if (!entry) continue;
+
+      const idTagMatch = entry.match(/^(\-\s*\[[^\]]+\]\s*\([^)]*\)\s*\[id=[^\]]+\]\s*)/);
+      const fields = idTagMatch?.[1].match(/\(([^)]*)\)\s*\[id=([^\]]+)\]/);
+      if (!fields || !inScope({ uri: fields[1], id: fields[2] }, domainLabel)) continue;
+      const prefix = idTagMatch[1];
+      const bodyCompact = prefix ? entry.slice(prefix.length) : entry;
+
+      const fitted = fitLineToBudget(lines, prefix, bodyCompact, buildProvisional, effectiveMaxTokens);
+      if (!fitted) break;
+      lines.push(fitted.line);
+      if (fitted.truncated) break;
+    }
+  }
+
+  if (lines.length === 0) return "";
+  const body = lines.join("\n");
+  const provisional = buildProvisional(lines);
+  const actualTokens = Math.min(effectiveMaxTokens, estimateTokens(provisional));
+  const finalText = `${openChrome}${makeHeader(lines.length, actualTokens)}\n${body}${closeChrome}`;
+  if (estimateTokens(finalText) <= effectiveMaxTokens) return finalText;
+
+  // Final safety clamp in case digit-width rounding ever bumps the token count.
+  let lo = 0;
+  let hi = body.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    const candidateBody = body.slice(0, mid).trimEnd() + "…";
+    const candidate = `${openChrome}${makeHeader(lines.length, effectiveMaxTokens)}\n${candidateBody}${closeChrome}`;
+    if (estimateTokens(candidate) <= effectiveMaxTokens) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (lo <= 0) return "";
+  const trimmedBody = body.slice(0, lo).trimEnd() + "…";
+  const clampedTokens = Math.min(
+    effectiveMaxTokens,
+    estimateTokens(`${openChrome}${makeHeader(lines.length, effectiveMaxTokens)}\n${trimmedBody}${closeChrome}`),
+  );
+  return `${openChrome}${makeHeader(lines.length, clampedTokens)}\n${trimmedBody}${closeChrome}`;
+}
+
+export async function runCortexRecall({ query, domain, taskId, config, observation, cortexHome = getCortexHome() }) {
+  const CORTEX_BIN = process.env.CORTEX_MD_BIN || join(homedir(), ".local", "bin", "cortex-md");
+  const RECALL_TIMEOUT_MS = Number(process.env.CORTEX_AB_TIMEOUT_MS) || 6000;
+  const maxTokens = Number.isFinite(Number(config?.maxTokens)) ? Number(config.maxTokens) : DEFAULT_MAX_TOKENS;
+  const limit = Number.isFinite(Number(config?.limit)) ? Number(config.limit) : DEFAULT_LIMIT;
+  const maxTier =
+    typeof config?.maxTier === "string" && config.maxTier.trim()
+      ? config.maxTier.trim().toLowerCase()
+      : DEFAULT_MAX_TIER;
   const rawMinScore = config?.minScore !== undefined ? Number(config.minScore) : 0.35;
   const minScore = Number.isFinite(rawMinScore) && rawMinScore >= 0 ? rawMinScore : 0.35;
 
-  const args = [
+  const baseArgs = [
     "recall",
     query.slice(0, MAX_QUERY_CHARS),
     "--dir",
@@ -419,34 +705,47 @@ export async function runCortexRecall({ query, domain, config, cortexHome = getC
     "--json",
   ];
   if (domain) {
-    args.push("--domain", domain);
+    baseArgs.push("--domain", domain);
   }
 
+  if (taskId != null) baseArgs.push("--task-id", taskId);
+
+  if (observation) {
+    const index = baseArgs.indexOf("--domain", 2);
+    observation.request = index === -1 ? "global" : baseArgs[index + 1];
+  }
+  const argsWithTier = maxTier ? [...baseArgs, "--max-tier", maxTier] : baseArgs;
+
   const t0 = performance.now();
-  const { stdout } = await execFileAsync(CORTEX_BIN, args, {
+  const { stdout } = await execFileAsync(CORTEX_BIN, argsWithTier, {
     timeout: RECALL_TIMEOUT_MS,
     maxBuffer: 2 * 1024 * 1024,
   });
   const latencyMs = Math.round((performance.now() - t0) * 100) / 100;
   const parsed = JSON.parse(stdout);
 
-  const items = Array.isArray(parsed.items) ? parsed.items : [];
-  const hits = items.length;
+  const items = Array.isArray(parsed.items) ? parsed.items.slice(0, limit) : [];
+  if (observation) observation.raw = parsed.resolved_domain;
   const resolvedDomain = parsed.resolved_domain || domain || "global";
-  const usedTokens =
-    hits === 0
-      ? 0
-      : typeof parsed.stats?.used_tokens === "number"
-        ? parsed.stats.used_tokens
-        : estimateTokens(parsed.context_text || "");
   const filteredLowScore =
     typeof parsed.stats?.filtered_low_score === "number" ? parsed.stats.filtered_low_score : 0;
   const tierCounts = parsed.stats?.tier_counts || {};
   const formatted = formatCortexContext(parsed.context_text || "", {
-    domain: resolvedDomain,
-    hits,
-    usedTokens,
+    domain: domain || "global",
+    taskId,
+    hits: items.length,
+    usedTokens:
+      items.length === 0
+        ? 0
+        : typeof parsed.stats?.used_tokens === "number"
+          ? parsed.stats.used_tokens
+          : estimateTokens(parsed.context_text || ""),
+    items,
+    maxTokens,
+    maxTier,
   });
+  const hits = formatted ? items.length : 0;
+  const usedTokens = formatted ? estimateTokens(formatted) : 0;
   const rssKb = readLatestDaemonRssKb(cortexHome);
 
   return {
@@ -480,6 +779,7 @@ async function runShadowWorker() {
     const res = await runCortexRecall({
       query: payload.query,
       domain: payload.domain || null,
+      taskId: payload.taskId,
       config: payload.config || {},
     });
     appendAbEvent(
@@ -515,7 +815,7 @@ async function runShadowWorker() {
         tierCounts: {},
         rssKb: null,
         ok: false,
-        error: String(err?.message || err).slice(0, 160),
+        error: err?.code ?? "recall_failed",
       },
       logPath,
     );
@@ -559,6 +859,20 @@ async function main() {
     return;
   }
 
+  const enableRoutingReadShadow = process.env.CORTEX_MD_ENABLE_ROUTING_READ_SHADOW === "1";
+  if (!enableRoutingReadShadow) return foreground(input);
+  const observation = { conversation: input.conversationId };
+  try {
+    return await foreground(input, observation);
+  } finally {
+    try {
+      const { observe } = await import("./routing-read-shadow.mjs");
+      observe(observation, _DatabaseSync, getCortexHome());
+    } catch { /* Observation must never alter hook output or A/B logging. */ }
+  }
+}
+
+async function foreground(input, observation) {
   // Skip tool-loop invocations (only run on initial user turn invocationNum === 0)
   if (input.invocationNum !== undefined && input.invocationNum !== null && input.invocationNum !== 0) {
     output({});
@@ -569,6 +883,7 @@ async function main() {
   const config = loadAbConfig(getAbConfigPath());
   const decision = decideBucket({ conversationId, config });
 
+  if (observation) observation.yielded = decision.bucket === "openviking";
   if (decision.bucket !== "cortex-md" && !decision.shadow) {
     output({});
     return;
@@ -580,24 +895,24 @@ async function main() {
     return;
   }
 
-  const userPrompt = sanitizeUserText(rawInput).trim();
+  const userPrompt = stripLeadingMentions(sanitizeUserText(rawInput)).trim();
   if (
     !userPrompt ||
-    userPrompt.length < MIN_QUERY_CHARS ||
     isInternalOrcaMail(userPrompt) ||
     isSlashCommand(userPrompt) ||
-    isTrivialQuery(userPrompt)
+    isTrivialQuery(userPrompt) ||
+    (userPrompt.length < MIN_QUERY_CHARS && !hasMemoryIntent(userPrompt))
   ) {
     output({});
     return;
   }
 
-  const domain = resolveDomain({
+  const {domain, taskId} = resolveScope({
     cwd: input.cwd,
     workingDirectory: input.workingDirectory,
     workspacePath: input.workspacePath,
     workspacePaths: input.workspacePaths,
-    promptText: rawInput,
+    conversationId,
   });
 
   // Shadow mode on Group A: fire-and-forget detached child, return {} immediately
@@ -605,6 +920,7 @@ async function main() {
     spawnShadowWorker({
       conversationId,
       domain,
+      taskId,
       query: userPrompt.slice(0, MAX_QUERY_CHARS),
       config,
       mode: decision.mode,
@@ -620,8 +936,11 @@ async function main() {
     const res = await runCortexRecall({
       query: userPrompt,
       domain,
+      taskId,
       config,
+      observation,
     });
+    if (observation) observation.success = true;
 
     appendAbEvent(
       {
@@ -671,7 +990,7 @@ async function main() {
         tierCounts: {},
         rssKb: null,
         ok: false,
-        error: String(err?.message || err).slice(0, 160),
+        error: err?.code ?? "recall_failed",
       },
       logPath,
     );

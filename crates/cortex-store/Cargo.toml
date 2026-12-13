@@ -5,7 +5,7 @@ edition = "2021"
 description = "Standalone pure-Rust Markdown + SQLite WAL/FTS5/Vector storage crate for cortex-md"
 
 [dependencies]
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled","hooks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

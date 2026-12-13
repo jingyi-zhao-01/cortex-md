@@ -181,6 +181,7 @@ pub struct DreamReport {
     pub data_dir: String,
     pub model: String,
     pub inbox_scanned: usize,
+    pub skipped_task_inbox: usize,
     #[serde(default)]
     pub transcripts_scanned: usize,
     #[serde(default)]
@@ -498,40 +499,17 @@ fn collect_top_experiences_for_inbox(
     out
 }
 
-fn collect_domain_indices(data_dir: &Path) -> Vec<(String, String)> {
-    let mut indices = Vec::new();
-    let global_idx = data_dir.join("global").join("INDEX.md");
-    if let Ok(content) = fs::read_to_string(&global_idx) {
-        if !content.trim().is_empty() {
-            indices.push(("global".to_string(), content));
-        }
-    }
-    if let Ok(entries) = fs::read_dir(data_dir.join("domains")) {
-        let mut names: Vec<String> = entries
-            .flatten()
-            .filter_map(|e| {
-                let p = e.path();
-                if p.is_dir() {
-                    p.file_name()
-                        .and_then(|s| s.to_str())
-                        .filter(|n| !n.starts_with('.'))
-                        .map(str::to_string)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        names.sort();
-        for name in names {
-            let idx_path = data_dir.join("domains").join(&name).join("INDEX.md");
-            if let Ok(content) = fs::read_to_string(&idx_path) {
-                if !content.trim().is_empty() {
-                    indices.push((name, content));
-                }
-            }
-        }
-    }
-    indices
+fn collect_domain_indices(store: &ContextStore) -> Result<Vec<(String, String)>, String> {
+    // Materialized indexes from older versions can still contain task titles.
+    let domains = store
+        .get_hit_stats(&HitStatsQuery::default())?
+        .into_iter()
+        .map(|row| row.domain)
+        .collect::<std::collections::BTreeSet<_>>();
+    domains
+        .into_iter()
+        .map(|d| store.get_domain_index(&d).map(|index| (d, index)))
+        .collect()
 }
 
 fn category_subdir(category: &str) -> &'static str {
@@ -839,6 +817,9 @@ pub fn parse_dream_actions(raw: &str) -> Result<Vec<DreamAction>, String> {
     if let Some(promotes) = obj.get("promote").and_then(|v| v.as_array()) {
         found_bucket = true;
         for item in promotes {
+            if item.get("target_id").is_some() {
+                continue;
+            }
             let p: PromoteAction = serde_json::from_value(item.clone())
                 .map_err(|e| format!("Invalid promote action: {e}"))?;
             actions.push(DreamAction::Promote(p));
@@ -863,6 +844,9 @@ pub fn parse_dream_actions(raw: &str) -> Result<Vec<DreamAction>, String> {
     if let Some(drops) = obj.get("drop").and_then(|v| v.as_array()) {
         found_bucket = true;
         for item in drops {
+            if item.get("target_id").is_some() {
+                continue;
+            }
             let d: DropAction = serde_json::from_value(item.clone())
                 .map_err(|e| format!("Invalid drop action: {e}"))?;
             actions.push(DreamAction::Drop(d));
@@ -882,6 +866,18 @@ pub fn parse_dream_actions(raw: &str) -> Result<Vec<DreamAction>, String> {
 fn parse_action_array(arr: &[Value]) -> Result<Vec<DreamAction>, String> {
     let mut actions = Vec::with_capacity(arr.len());
     for item in arr {
+        // Unsupported destructive verbs must never execute or suppress valid siblings.
+        if matches!(
+            item["action"].as_str(),
+            Some("update" | "archive" | "delete")
+        ) {
+            continue;
+        }
+        if matches!(item["action"].as_str(), Some("promote" | "drop"))
+            && item.get("target_id").is_some()
+        {
+            continue;
+        }
         let act: DreamAction = serde_json::from_value(item.clone())
             .map_err(|e| format!("Invalid dream action entry: {e}"))?;
         actions.push(act);
@@ -1154,6 +1150,38 @@ fn has_inbox_source(inbox_filename: &str) -> bool {
     !trimmed.is_empty() && trimmed.ends_with(".md")
 }
 
+// Recheck disk as well as the index in case a note was tagged after sync.
+fn general_file(dir: &Path, uri: &str) -> bool {
+    is_safe_relative_path(uri)
+        && fs::read_to_string(dir.join(uri)).is_ok_and(|raw| {
+            cortex_store::markdown::parse_memory_markdown(&raw, uri, 0)
+                .task_id
+                .is_none()
+        })
+}
+
+fn general_action(
+    store: &ContextStore,
+    inbox: &[(String, StoredDoc)],
+    action: &DreamAction,
+) -> bool {
+    let (source, target) = match action {
+        DreamAction::Promote(p) => (&p.inbox_filename, None),
+        DreamAction::Drop(d) => (&d.inbox_filename, None),
+        DreamAction::Merge(m) => (&m.inbox_filename, Some(&m.target_id)),
+        DreamAction::Refine(r) => (&r.inbox_filename, Some(&r.target_id)),
+    };
+    (source.is_empty()
+        || (is_safe_filename(source)
+            && inbox.iter().any(|(name, _)| name == source)
+            && general_file(store.data_dir(), &format!("inbox/{source}"))))
+        && target.is_none_or(|id| {
+            store.get_doc(id).ok().flatten().is_some_and(|doc| {
+                doc.task_id.is_none() && general_file(store.data_dir(), &doc.uri)
+            })
+        })
+}
+
 pub fn run_dream_with_client<C: DreamLlmClient>(
     store: &mut ContextStore,
     opts: &DreamOptions,
@@ -1189,6 +1217,7 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
             data_dir: data_dir.display().to_string(),
             model: model_name.to_string(),
             inbox_scanned: 0,
+            skipped_task_inbox: 0,
             transcripts_scanned: bookmarked,
             redacted_secrets: 0,
             noisy_candidates: Vec::new(),
@@ -1206,6 +1235,9 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
     }
 
     let mut inbox = store.list_inbox()?;
+    let total = inbox.len();
+    inbox.retain(|(_, doc)| doc.task_id.is_none());
+    let skipped_task_inbox = total - inbox.len();
     if opts.max_inbox > 0 && inbox.len() > opts.max_inbox {
         inbox.truncate(opts.max_inbox);
     }
@@ -1248,6 +1280,7 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
         }
     }
 
+    noisy_candidates.retain(|c| general_file(&data_dir, &c.uri));
     // Zero-cost fast path: nothing in inbox, no qualifying transcripts, and no noisy candidates.
     if inbox.is_empty() && transcript_scan.digests.is_empty() && noisy_candidates.is_empty() {
         if !opts.dry_run && !transcript_scan.updated_cursors.is_empty() {
@@ -1276,6 +1309,7 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
             data_dir: data_dir.display().to_string(),
             model: model_name.to_string(),
             inbox_scanned: 0,
+            skipped_task_inbox,
             transcripts_scanned: 0,
             redacted_secrets,
             noisy_candidates: Vec::new(),
@@ -1293,7 +1327,7 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
     }
 
     let planned_actions = if !inbox.is_empty() || !transcript_scan.digests.is_empty() {
-        let indices = collect_domain_indices(&data_dir);
+        let indices = collect_domain_indices(store)?;
         let existing_memories = collect_existing_memories_summary(store);
         let top_experiences = collect_top_experiences_for_inbox(store, &inbox);
         let (system_prompt, user_prompt, prompt_redacted) = build_dream_prompts(
@@ -1305,7 +1339,15 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
         );
         redacted_secrets += prompt_redacted;
         let raw_response = client.complete_json(&system_prompt, &user_prompt)?;
-        parse_dream_actions(&raw_response)?
+        let mut actions = parse_dream_actions(&raw_response)?;
+        actions.retain(|act| {
+            let allowed = general_action(store, &inbox, act);
+            if !allowed {
+                warnings.push("Skipped protected or unavailable dream source/target".into());
+            }
+            allowed
+        });
+        actions
     } else {
         Vec::new()
     };
@@ -1344,6 +1386,7 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
             data_dir: data_dir.display().to_string(),
             model: model_name.to_string(),
             inbox_scanned,
+            skipped_task_inbox,
             transcripts_scanned,
             redacted_secrets,
             noisy_candidates,
@@ -1368,6 +1411,9 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
     let now_iso = format_iso_utc(now_ms);
 
     for action in &planned_actions {
+        if !general_action(store, &inbox, action) {
+            continue;
+        }
         match action {
             DreamAction::Promote(p) => {
                 let from_inbox = has_inbox_source(&p.inbox_filename);
@@ -1565,6 +1611,9 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
     }
 
     for candidate in &noisy_candidates {
+        if !general_file(&data_dir, &candidate.uri) {
+            continue;
+        }
         match archive_file_preserving_rel(&data_dir, &candidate.uri) {
             Ok(_) => archived_noisy += 1,
             Err(e) => warnings.push(format!(
@@ -1613,6 +1662,7 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
         data_dir: data_dir.display().to_string(),
         model: model_name.to_string(),
         inbox_scanned,
+        skipped_task_inbox,
         transcripts_scanned,
         redacted_secrets,
         noisy_candidates,
@@ -1632,8 +1682,8 @@ pub fn run_dream_with_client<C: DreamLlmClient>(
 pub fn format_dream_human(report: &DreamReport) -> String {
     if report.action == "noop" {
         return format!(
-            "cortex-md dream: noop (0 inbox notes, 0 transcripts, 0 noisy candidates, {:.1} ms)\n",
-            report.duration_ms
+            "cortex-md dream: noop (0 inbox notes, 0 transcripts, 0 noisy candidates, {} task inbox skipped, {:.1} ms)\n",
+            report.skipped_task_inbox,report.duration_ms
         );
     }
     if report.action == "init_cursors" {
@@ -1650,8 +1700,8 @@ pub fn format_dream_human(report: &DreamReport) -> String {
         report.model, report.duration_ms
     ));
     out.push_str(&format!(
-        "  inbox scanned: {} | transcripts scanned: {} | redacted secrets: {} | planned actions: {}\n",
-        report.inbox_scanned,
+        "  inbox scanned: {} | task inbox skipped: {} | transcripts scanned: {} | redacted secrets: {} | planned actions: {}\n",
+        report.inbox_scanned, report.skipped_task_inbox,
         report.transcripts_scanned,
         report.redacted_secrets,
         report.planned_actions.len()
@@ -2398,5 +2448,117 @@ mod tests {
                 .expect("second run noop");
         assert_eq!(noop_report.action, "noop");
         assert_eq!(client3.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn dream_task_isolation() {
+        struct Fake;
+        impl DreamLlmClient for Fake {
+            fn complete_json(&self, _: &str, user: &str) -> Result<String, String> {
+                assert!(!user.contains("private"));
+                assert!(user.contains("shared.md"));
+                Ok(json!({"actions":[
+                    {"action":"promote","inbox_filename":"private.md","title":"bad","l0":"bad"},
+                    {"action":"promote","target_id":"privateexp","title":"bad","l0":"bad"},
+                    {"action":"merge","inbox_filename":"private.md","target_id":"sharedexp","append_details":"bad"},
+                    {"action":"drop","inbox_filename":"private.md"},
+                    {"action":"merge","target_id":"privateexp","append_details":"bad"},
+                    {"action":"refine","target_id":"privateexp","updated_l0":"bad"},
+                    {"action":"update","target_id":"privateexp"},
+                    {"action":"archive","target_id":"privatecase"},
+                    {"action":"delete","target_id":"privatecase"},
+                    {"action":"promote","inbox_filename":"shared.md","title":"ordinary","l0":"promotedmarker"},
+                    {"action":"refine","target_id":"sharedexp","updated_l0":"revisedmarker"}
+                ]}).to_string())
+            }
+        }
+        let dir = TempDirGuard::new("binding");
+        let mut store = open_test_store(&dir.path);
+        let mut protected = Vec::new();
+        for (folder, id, category) in [
+            ("inbox", "private", "note"),
+            ("inbox", "shared", "note"),
+            (
+                "domains/strategy-tester/experiences",
+                "privateexp",
+                "experience",
+            ),
+            (
+                "domains/strategy-tester/experiences",
+                "sharedexp",
+                "experience",
+            ),
+            ("domains/strategy-tester/cases", "privatecase", "case"),
+            ("domains/strategy-tester/cases", "noise", "case"),
+        ] {
+            let path = dir.path.join(folder).join(format!("{id}.md"));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let tag = if id.starts_with("private") {
+                "task_id: job_alpha\n"
+            } else {
+                ""
+            };
+            let body=format!("---\nid: {id}\ndomain: strategy-tester\ncategory: {category}\ntitle: {id}\n{tag}---\n{id}\n");
+            fs::write(&path, &body).unwrap();
+            if !tag.is_empty() {
+                protected.push((path, body));
+            }
+        }
+        store.sync().unwrap();
+        store
+            .record_exposure(&["privatecase".into(), "noise".into()])
+            .unwrap();
+        fs::write(
+            dir.path.join("domains/strategy-tester/INDEX.md"),
+            "private legacy",
+        )
+        .unwrap();
+        for dry_run in [true, false] {
+            let opts = DreamOptions {
+                dry_run,
+                skip_transcripts: true,
+                min_noise_exposes: 1,
+                ..Default::default()
+            };
+            let r = run_dream_with_client(&mut store, &opts, "fake", &Fake).unwrap();
+            assert_eq!(
+                (
+                    r.skipped_task_inbox,
+                    r.inbox_scanned,
+                    r.planned_actions.len()
+                ),
+                (1, 1, 2)
+            );
+            assert_eq!(r.noisy_candidates.len(), 1);
+            assert_eq!(r.noisy_candidates[0].id, "noise");
+            if !dry_run {
+                assert!(r.synced);
+                assert_eq!((r.promoted, r.refined, r.archived_noisy), (1, 1, 1));
+            }
+            for (path, text) in &protected {
+                assert_eq!(&fs::read_to_string(path).unwrap(), text);
+            }
+        }
+        assert!(dir
+            .path
+            .join(".archive/domains/strategy-tester/cases/noise.md")
+            .is_file());
+        assert_eq!(
+            store.get_doc("sharedexp").unwrap().unwrap().l0,
+            "revisedmarker"
+        );
+        assert!(!store
+            .search_bm25("promotedmarker", 10, None)
+            .unwrap()
+            .is_empty());
+        for task in [None, Some("job_beta"), Some("job_alpha")] {
+            let hits = store
+                .search_bm25_for_task("privateexp", 10, Some("strategy-tester"), task)
+                .unwrap();
+            assert_eq!(
+                hits.iter().any(|h| h.id == "privateexp"),
+                task == Some("job_alpha")
+            );
+        }
     }
 }

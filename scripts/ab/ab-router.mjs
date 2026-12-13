@@ -28,8 +28,9 @@ export const DEFAULT_AB_CONFIG = Object.freeze({
   cortexPercent: 50,
   salt: "cortex-vs-ov-2026-12",
   shadowOnControl: false,
-  maxTokens: 1200,
-  limit: 8,
+  maxTokens: 600,
+  limit: 4,
+  maxTier: "l1",
   minScore: 0.35,
   overrides: {},
 });
@@ -173,9 +174,30 @@ export function decideBucket({ conversationId, config }) {
   };
 }
 
+/**
+ * Conservative CJK-aware token estimator calibrated against BPE tokenizers
+ * (tiktoken o200k_base & cl100k_base).
+ *
+ * - Non-ASCII (CJK, fullwidth punctuation, symbols): 1.25 tok/code-unit
+ * - ASCII digits / punctuation / symbols / newlines: 0.55 tok/char
+ * - ASCII letters & spaces:                          0.25 tok/char
+ */
 export function estimateTokens(text) {
   if (typeof text !== "string" || !text) return 0;
-  return Math.ceil(text.length / 4);
+  let nonAscii = 0;
+  let asciiSym = 0;
+  let asciiWord = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code > 0x7f) {
+      nonAscii += 1;
+    } else if ((code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a) || code === 0x20) {
+      asciiWord += 1;
+    } else {
+      asciiSym += 1;
+    }
+  }
+  return Math.ceil(nonAscii * 1.25 + asciiSym * 0.55 + asciiWord * 0.25);
 }
 
 /**
